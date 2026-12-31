@@ -1,0 +1,91 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width,initial-scale=1" />
+    <title>Governor</title>
+    <link rel="stylesheet" href="style.css" />
+  </head>
+  <body>
+    <header>
+      <div class="brand">
+        <svg width="26" height="26" viewBox="0 0 32 32" aria-hidden="true">
+          <rect x="1" y="1" width="30" height="30" rx="9" fill="var(--ink)" />
+          <path
+            d="M24.6 16a8.6 8.6 0 1 1-8.6-8.6"
+            stroke="var(--paper)"
+            stroke-width="2.6"
+            fill="none"
+            stroke-linecap="round"
+          />
+          <path d="m25.3 6.7-6.8 11.8-6 1 1.2-5.8Z" fill="#49dfb5" /></svg
+        >Governor
+      </div>
+      <div class="line">
+        <button class="bare" id="locale" aria-label="한국어 / English">한국어</button>
+        <button class="bare icon" id="reload" title="Refresh">
+          <svg viewBox="0 0 24 24"><path d="M20 11a8 8 0 1 0-2 6M20 5v6h-6" /></svg>
+        </button>
+        <button class="bare icon" id="options" title="Settings" aria-expanded="false">
+          <svg viewBox="0 0 24 24">
+            <path d="M4 8h7m5 0h4M4 16h3m5 0h8" />
+            <circle cx="13.5" cy="8" r="2.5" />
+            <circle cx="9.5" cy="16" r="2.5" />
+          </svg>
+        </button>
+      </div>
+    </header>
+    <main>
+      <section id="workspace"></section>
+      <div id="error" role="alert" hidden></div>
+      <section id="settings" hidden></section>
+      <div id="composer">
+        <h1 id="heading"></h1>
+        <div class="entry">
+          <textarea
+            rows="4"
+            id="goal"
+            maxlength="6000"
+            spellcheck="false"
+            autocapitalize="sentences"
+          ></textarea>
+          <div class="actions">
+            <button id="attach" class="bare icon" title="Import">
+              <svg viewBox="0 0 24 24">
+                <path
+                  d="M8 12.5l6.6-6.6a2.5 2.5 0 0 1 3.6 3.5l-8.5 8.5a4 4 0 0 1-5.7-5.6L13 3.2M7.5 13l-.1.1M8 21a7 7 0 0 0 5-2l7.2-7.2"
+                />
+              </svg>
+            </button>
+            <input type="file" id="source" accept=".md,.txt,text/markdown,text/plain" hidden />
+            <button class="bare spark" id="enhance">
+              <svg viewBox="0 0 24 24">
+                <path
+                  d="M10 3l2.2 6.8L19 12l-6.8 2.2L10 21l-2.2-6.8L1 12l6.8-2.2Z M19 1v6m-3-3h6"
+                /></svg
+              ><span></span>
+            </button>
+            <button class="bare" id="undo" hidden></button>
+            <span id="count"></span>
+          </div>
+        </div>
+        <div class="line submit">
+          <div id="modes" role="group"></div>
+          <button id="submit" class="primary">
+            <span></span><svg viewBox="0 0 24 24"><path d="M5 12h14m-6-6 6 6-6 6" /></svg>
+          </button>
+        </div>
+        <p class="muted note" id="hint"></p>
+      </div>
+      <div id="busy" class="line" role="status" hidden>
+        <i class="spinner"></i><span></span><button class="bare" id="cancel"></button>
+      </div>
+      <section id="transient" hidden></section>
+      <section id="work" aria-live="polite"></section>
+      <section id="inventory" class="separator"></section>
+      <section id="history"></section>
+      <div id="privacy"></div>
+    </main>
+    <script src="app.js"></script>
+  </body>
+</html>

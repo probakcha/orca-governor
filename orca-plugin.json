@@ -1,0 +1,71 @@
+{
+  "manifestVersion": 2,
+  "id": "governor",
+  "name": "Governor",
+  "version": "1.0.0",
+  "description": "Describe a goal, refine the prompt and review a plan or run it. Governor routes work to installed Orca agents using model capabilities, reasoning effort and available quota. English / 한국어.",
+  "author": {
+    "name": "probakcha",
+    "url": "https://github.com/probakcha"
+  },
+  "repository": "https://github.com/probakcha/orca-governor",
+  "license": "MIT",
+  "icon": "assets/icon.png",
+  "cover": {
+    "path": "assets/cover.png",
+    "alt": "Governor compass. Describe the goal. Route the work."
+  },
+  "screenshots": [
+    {
+      "path": "assets/en.png",
+      "alt": "English goal editor and a two-step plan for an Excel export, shown side by side with sample data.",
+      "caption": "Review the work, agent choices and acceptance checks before running."
+    },
+    {
+      "path": "assets/ko.png",
+      "alt": "한국어 목표 입력창과 주문 내보내기 예시의 두 단계 실행 계획.",
+      "caption": "목표를 입력하면 모델과 추론 수준, 검증 항목을 제안합니다."
+    }
+  ],
+  "engines": {
+    "orca": ">=1.4.328"
+  },
+  "execution": "trusted-worker",
+  "pluginApi": 1,
+  "main": "src/worker.ts",
+  "contributes": {
+    "panels": [
+      {
+        "id": "governor",
+        "title": "Governor",
+        "icon": {
+          "path": "M21 12A9 9 0 1 1 12 3 M21 4L13.5 14L7 17L10 10.5Z M12 19V21 M3 12H5"
+        },
+        "entry": "panel/index.html",
+        "ui": "html"
+      }
+    ],
+    "statusBarItems": [
+      {
+        "id": "activity",
+        "text": "Governor",
+        "icon": "gauge",
+        "tooltip": "Governor"
+      }
+    ]
+  },
+  "capabilities": [
+    {
+      "kind": "workspace:read"
+    },
+    {
+      "kind": "agent:read"
+    },
+    {
+      "kind": "agent:launch"
+    },
+    {
+      "kind": "storage:own"
+    }
+  ]
+}
