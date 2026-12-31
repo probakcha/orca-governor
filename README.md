@@ -1,4 +1,4 @@
-# Governor 2.3.1 for Orca
+# Governor 3.0.0 for Orca
 
 [한국어 안내](README.ko.md) · [Plugin page](https://orca.dev/plugins/probakcha/orca-governor) · [Releases](https://github.com/probakcha/orca-governor/releases)
 
@@ -19,10 +19,10 @@ orca plugin update probakcha.governor
 For a new GitHub installation, review the access notice and run the approval command Orca prints only if you agree.
 
 ```sh
-orca plugin install probakcha/orca-governor@v2.3.1
+orca plugin install probakcha/orca-governor@v3.0.0
 ```
 
-Open with `orca plugin open probakcha.governor`. The update preserves workspace preferences, history, account groups and statistics. Regenerate an old preview for current project and account information. There is no automatic replay on upgrade. Governor supports local folders and Git worktrees. SSH, WSL and paired servers are excluded.
+Version 3 adds `history:read` for session totals. Review the access shown by Orca when upgrading. Open with `orca plugin open probakcha.governor`. The update preserves workspace preferences, history, account groups and statistics. Regenerate an old preview for current project and account information. There is no automatic replay on upgrade. Governor supports local folders and Git worktrees. SSH, WSL and paired servers are excluded.
 
 ## From goal to result
 
@@ -54,6 +54,27 @@ Governor looks for a project in the current workspace, up to three levels and 64
 Expand **Source files** below an answer to see the sampled line ranges and detected test and build commands. Governor starts no implementation steps or project checks in Ask. Review suggestions against the cited files. Include a location such as `src/worker.ts:100` to focus the review.
 
 For questions about Governor itself, the panel checks the installed version and running state. It can review its own packaged source when you ask about the installed copy or the workspace has no Governor checkout. It excludes unrelated workspace code even when the package cannot be read.
+
+## Model performance
+
+Expand **Model performance**. It opens on **Governor only** for the past 30 days. Choose today, 7 days, 30 days or all retained records and optionally filter by role or task. Recording starts with v3.0.
+
+![Sample model comparison and usage by request](assets/insights-en.png)
+
+- **Models** shows call share by model and effort, known tokens, median time and first-pass checks. Expand a model to inspect plans used, replies reused, recoveries, available cost estimates and efficiency. Bars show frequency of use.
+- **Requests** connects Ask, Enhance, planning, implementation and retries. Select the token count or ID under a reply to open its record. Topics and IDs are automatic. You can add a short local name, rate answer accuracy or mark plans as helpful. Press the same rating again to undo it.
+- **Analysis** compares models within one project, role, task type and difficulty. It highlights differences only with at least five first checks or ratings for each candidate and a clear gap. User ratings and local checks have separate denominators.
+- **Analyze with AI** sends the planner aggregated numbers for the current filters, limited to the 48 most-used combinations. It omits prompts, responses, code, aliases, account and workspace identifiers and other sessions. This optional request can consume quota and is recorded separately. It is excluded from subsequent analysis and adaptive routing. The last matching analysis can be reused from worker memory if the aggregates, settings and route are unchanged.
+
+**Measurement.** A provider-reported model takes precedence over the requested model. The original route stays visible. Multi-model totals are shown separately and excluded from model recommendations and AI analysis. A route mismatch stays out of automatic learning. Background calls use counters reported by the provider tool. Implementation totals require one local session with a matching workspace, provider, unique dispatch marker and time window. A renamed session, missing history or ambiguous match can leave usage unknown. Cache and reasoning counts can overlap with input or output. Governor avoids adding them twice. Provider-supplied USD estimates are separate from bills and subscription quota changes.
+
+A verified step needs both completion evidence and passing local checks. A self-report or `git diff --check` alone stays separate. Tokens per pass divide implementation tokens in the selection, including failed attempts and retries, by passed steps. Missing usage or incomplete checks leave that metric blank. Unit cost estimates require price coverage for every relevant call. Answer delivery alone never counts as accuracy.
+
+**All workspace sessions** is a separate view. Orca's `history:read` permission supplies up to 200 recent sessions filtered to the current local workspace. Metadata includes the title, which may contain part of the first message, provider, session ID, branch, times, message count and token total. The API omits conversation bodies and model-level breakdowns. Governor uses titles only for matching. The date filter selects by last activity and the totals cover entire sessions. The list stays out of storage, Governor totals, AI analysis and routing. Closing the section restores the default scope.
+
+**Adaptive routing** uses up to 90 days of similar work in this workspace, project, role, task type and difficulty. With fewer than five qualifying first attempts it uses the usual routing rules. It considers first checks for implementation, actual ratings and delivery for replies, median time and measured token efficiency. Pins, exclusions, account restrictions, reserves and preflight checks still apply. This adjustment runs locally without an additional model call.
+
+The per-workspace ledger retains up to 400 calls or 216 KiB, evicting older requests together. It omits prompt and answer text, code and session titles. Keep private information out of optional local names. Saved plans and execution records retain their existing behavior described below.
 
 ## Optional account groups
 
@@ -103,9 +124,9 @@ Governor keeps the current account across related steps when it has enough capac
 
 ## Access and privacy
 
-Governor is an independent community plugin. Its trusted Node worker runs with the local user's OS permissions. Orca grants `workspace:read`, `agent:read`, `agent:launch` and `storage:own`. It installs no global hooks or proxy. The worker uses the local Orca CLI for discovery, account selection and agent launches. It keeps masked labels and opaque keys for routing and does not store raw account records or sign-in secrets. No developer service or analytics endpoint is involved.
+Governor is an independent community plugin. Its trusted Node worker runs with the local user's OS permissions. Orca grants `workspace:read`, `agent:read`, `agent:launch`, `history:read` and `storage:own`. It installs no global hooks or proxy. The worker uses the local Orca CLI for discovery, account selection and agent launches. It keeps masked labels and opaque keys for routing and does not store raw account records or sign-in secrets. No developer service or analytics endpoint is involved.
 
-The planner checks that the provider CLI login matches the account selected in Orca. Governor does not read credential files or tokens. AI planning requires a compatible local Codex, Claude or Antigravity CLI. If the account cannot be confirmed, Governor withholds the request. It never retries in a chat when a tool is unavailable or a reply cannot be verified.
+The planner checks that the provider CLI login matches the account selected in Orca. Governor does not read credential files or authentication tokens. AI planning requires a compatible local Codex, Claude or Antigravity CLI. If the account cannot be confirmed, Governor withholds the request. It never retries in a chat when a tool is unavailable or a reply cannot be verified.
 
 The planner runs in a temporary directory outside the workspace. It passes the goal, stack, file names, available checks and enabled Ask excerpts through standard input. It restricts tool use, checks for a completed response and cleans up the temporary directory. **Cancel** stops the background request. Work already processed may still count toward usage.
 
@@ -113,7 +134,7 @@ The planner runs in a temporary directory outside the workspace. It passes the g
 
 Governor keeps Ask replies and excerpts out of its saved plans and history. Provider and CLI retention policies and charges apply. **Implementation prompts remain in the Orca work chat and may be visible in local process arguments.** Keep secrets out of prompts.
 
-**Settings → Clear history** deletes Governor's saved plan, run history and statistics for the current workspace. It preserves account groups, preferences, existing Orca chats and exported files.
+**Settings → Clear history** deletes Governor's saved plan, run history, usage ledger, ratings, local names and statistics for the current workspace. It preserves account groups, preferences, existing Orca chats and exported files.
 
 ## Development
 

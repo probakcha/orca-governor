@@ -120,6 +120,9 @@ export type Plan = {
   source: string
   plannerRoute?: Route
   background?: boolean
+  traceId?: string
+  measuredTokens?: number
+  reused?: boolean
   note: string
   answer: string
 }
@@ -130,6 +133,7 @@ export type Route = {
   effort: string
   remaining: number | null
   reason: string
+  depth?: number
   account?: Choice
 }
 export type Metric = {
@@ -157,6 +161,8 @@ export type Preview = {
 export type Evidence = { name: string; ok: boolean; info: string }
 export type EventItem = { at: number; text: string }
 export type StepResult = {
+  dispatch?: string
+  checkMs?: number
   number: number
   outcome: string
   summary: string
@@ -215,6 +221,7 @@ export type Run = {
   branch?: string
   switched?: number
   lastDispatch?: string
+  sentDispatch?: string
   limitHandoffs?: number[]
   recovery?: 'checkpoint' | 'session'
 }

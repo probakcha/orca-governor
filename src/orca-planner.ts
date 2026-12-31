@@ -4,6 +4,8 @@ import { join } from 'node:path'
 import { inFolder, runFile } from './local.ts'
 import type { ProcessResult } from './local.ts'
 import { selectedLogin, verifyLogin } from './planner-runtime.ts'
+import { providerUsage } from './meter.ts'
+import type { Usage } from './meter.ts'
 import { list, object, safeModel } from './types.ts'
 import type { Route, Source } from './types.ts'
 
@@ -13,6 +15,8 @@ export type PlannerPort = {
   account: () => Promise<unknown>
   beforeSend: () => Promise<void>
   run?: typeof runFile
+  sent?: () => void
+  usage?: (value: Usage) => void
 }
 
 export function backgroundRequest(route: Route, prompt: string) {
@@ -240,9 +244,12 @@ export async function askOrca(
         signal,
         login.env
       )
+      port.sent?.()
     })
     if (!pending) throw Error('ACCOUNT_UNAVAILABLE')
     const result = await pending
+    const usage = providerUsage(route.agent, result)
+    if (usage) port.usage?.(usage)
     ensureActive()
     return plannerAnswer(route.agent, result)
   } finally {

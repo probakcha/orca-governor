@@ -5,6 +5,9 @@ import { active, preferences, initialBook } from './types.ts'
 import type { Context, Source, Provider, Run } from './types.ts'
 import { start, tick, progress, stop, recover } from './engine.ts'
 import type { Port } from './engine.ts'
+import { executionActivity, putActivity } from './activity.ts'
+import type { Ledger } from './activity.ts'
+import { dispatchTitle } from './meter.ts'
 import { localPlan, prepare, parseResult } from './planning.ts'
 
 function setup(options: { two?: boolean; limit?: number; review?: boolean; risk?: boolean } = {}) {
@@ -557,4 +560,62 @@ test('durable handoff precedes dispatch and a pending receipt cannot start twice
   assert.equal(x.run().phase, 'unknown')
   await assert.rejects(recover(x.port, x.s, x.b, x.run().id), /STALE_PLAN/)
   assert.equal(x.launches.length, 2)
+})
+test('Meter each actual writer attempt once, keep the failed step and connect it to the originating plan', async () => {
+  const w = setup()
+  w.p.plan.traceId = '33333333-3333-4333-8333-333333333333'
+  const ledger: Ledger = { rows: [] }
+  const save = w.port.save
+  w.port.save = async (s, b) => {
+    await save(s, b)
+    const observed = executionActivity(b.run!)
+    if (observed) putActivity(ledger, observed)
+  }
+  await w.start()
+  assert.equal(ledger.rows.length, 0)
+  const sent = w.run().lastDispatch!
+  assert.ok(w.launches[0].some((x) => x.startsWith(dispatchTitle(sent))))
+  w.fail()
+  await w.tick()
+  assert.equal(ledger.rows[0].outcome, 'check_failed')
+  assert.equal(ledger.rows[0].id, sent)
+  w.port.verify = async () => [{ name: 'node --test', ok: true, info: 'passed' }]
+  await w.tick()
+  assert.equal(ledger.rows.length, 2)
+  assert.equal(ledger.rows[0].attempt, 2)
+  assert.equal(ledger.rows[0].outcome, 'verified')
+  assert.equal(ledger.rows[0].goal, w.p.plan.traceId)
+  assert.notEqual(ledger.rows[0].id, ledger.rows[1].id)
+  assert.equal(ledger.rows[0].step, 1)
+  assert.equal(ledger.rows[0].usage, undefined)
+})
+test('A denied gate or local baseline emits no model attempt. A diff-only completion stays self-reported', async () => {
+  const denied = setup()
+  denied.port.permit = async () => {
+    throw Error('ACCOUNT_CHANGED')
+  }
+  await denied.start()
+  assert.equal(executionActivity(denied.run()), undefined)
+  const baseline = setup()
+  baseline.p.policy.verifyFirst = true
+  await baseline.start()
+  assert.equal(baseline.launches.length, 0)
+  assert.equal(executionActivity(baseline.run()), undefined)
+  const local = setup({ review: true })
+  await local.start()
+  await local.tick()
+  assert.equal(executionActivity(local.run())?.outcome, 'reported')
+})
+test('A receipt from step one cannot be reassigned to a later step blocked by the gate', async () => {
+  const w = setup({ two: true })
+  await w.start()
+  const id = w.run().lastDispatch
+  w.port.permit = async () => {
+    throw Error('ACCOUNT_CHANGED')
+  }
+  await w.tick()
+  const row = executionActivity(w.run())!
+  assert.equal(row.step, 1)
+  assert.equal(row.id, id)
+  assert.equal(row.outcome, 'verified')
 })

@@ -1,6 +1,7 @@
 import { JSDOM } from 'jsdom'
 import { readFileSync } from 'node:fs'
 import { strict as assert } from 'node:assert'
+import { dashboard } from '../src/insights.ts'
 import { draft } from '../src/planning.ts'
 import { initialBook, preferences } from '../src/types.ts'
 import { providersFrom } from '../src/router.ts'
@@ -8,7 +9,8 @@ import { fileURLToPath } from 'node:url'
 import { normalizeGroups, selection } from '../src/accounts.ts'
 const folder = fileURLToPath(new URL('../panel/', import.meta.url))
 const html = readFileSync(folder + 'index.html', 'utf8')
-const src = readFileSync(folder + 'app.js', 'utf8')
+const src =
+  readFileSync(folder + 'insights.js', 'utf8') + '\n;\n' + readFileSync(folder + 'app.js', 'utf8')
 const context = {
   stack: ['Node.js'],
   git: true,
@@ -43,11 +45,76 @@ let groups = normalizeGroups(null),
   planning = () => {},
   last = {}
 const store = new Map()
+const traceId = 'eae50adc-7754-47d9-8182-a24f4ba94a17'
+const sample = {
+  id: traceId,
+  goal: traceId,
+  at: Date.now() - 200,
+  area: 'scope',
+  topic: 'review',
+  agent: 'codex',
+  model: 'gpt-example',
+  effort: 'medium',
+  stage: 'ask',
+  kind: 'analysis',
+  depth: 2,
+  ms: 3500,
+  outcome: 'answered',
+  usage: { source: 'provider', total: 3320, input: 3200, output: 120, read: 2200, usd: 0.012 }
+}
+const records = [
+  sample,
+  {
+    ...sample,
+    id: '89458fcc-313d-42d9-8365-97026591a96a',
+    goal: '89458fcc-313d-42d9-8365-97026591a96a',
+    agent: 'claude',
+    model: 'sample',
+    usage: undefined,
+    at: Date.now() - 300
+  }
+]
 const outbound = []
 const request = async (name, data, options) => {
   JSON.parse(JSON.stringify(data))
   outbound.push(name)
   switch (name) {
+    case 'insights': {
+      last.insights = data
+      if (data.scope === 'workspace') {
+        if (last.holdSessions) await last.holdSessions
+        return {
+          ok: true,
+          data: {
+            scope: 'workspace',
+            sessions: [
+              {
+                agent: 'codex',
+                at: Date.now(),
+                tokens: 20124,
+                messages: 2,
+                running: false,
+                governor: false
+              }
+            ],
+            providers: [{ agent: 'codex', sessions: 1, known: 1, tokens: 20124 }],
+            total: 1,
+            known: 1,
+            tokens: 20124,
+            offset: 0,
+            truncated: true
+          }
+        }
+      }
+      const d = dashboard(records, data.days, data.kind, data.role)
+      return { ok: true, data: { ...d, offset: 0, totalGoals: d.goals.length, scope: 'governor' } }
+    }
+    case 'annotate': {
+      const r = records.find((r) => r.id === data.id)
+      if (typeof data.alias === 'string') r.alias = data.alias
+      else r.feedback = data.vote || undefined
+      return { ok: true, data: true }
+    }
     case 'overview':
       return {
         ok: true,
@@ -89,6 +156,14 @@ const request = async (name, data, options) => {
       return last.finalReply
     }
     case 'draft': {
+      if (data.analysis) {
+        last.reportRequest = data
+        if (last.analysisFail) return { ok: false, code: 'NO_ANALYST' }
+        return {
+          ok: true,
+          data: { answer: '<img src=x onerror=oops()>', route: 'example', id: 'example' }
+        }
+      }
       const { lang, mode, goal } = data
       last.draft = data
       planning({ workspace: 'abc', name: 'Codex', model: 'gpt-example', effort: 'medium' })
@@ -139,6 +214,7 @@ const request = async (name, data, options) => {
                   acceptance: ['Check']
                 })
       )
+      if (mode === 'ask') p.plan.traceId = traceId
       if (['auto', 'plan'].includes(mode)) book.preview = p
       const reply = {
         ok: true,
@@ -228,6 +304,83 @@ assert.ok($('#transient').textContent.includes('<img') && !$('#transient img'))
 assert.match($('#transient').textContent, /참고한 파일 2개 · Codex/)
 assert.match($('#transient').textContent, /gpt-example/)
 assert.match($('#transient').textContent, /#1234/)
+
+assert.ok(!outbound.includes('insights'), 'collapsed insights must not read history')
+assert.equal($('#insights').open, false)
+const field = async (name, value) => {
+  const el = $('[data-ig-field="' + name + '"]')
+  assert.ok(el)
+  el.value = value
+  el.dispatchEvent(new dom.window.Event('change', { bubbles: true }))
+  await wait()
+}
+const answerBefore = $('#transient').textContent
+const goalBefore = $('#goal').value
+await click('[data-usage]')
+assert.ok($('#insights').open)
+assert.equal(last.insights.scope, 'governor')
+assert.equal(last.insights.find, traceId)
+assert.ok($('.ig-goal').open)
+assert.match($('.ig-goal').textContent, /3,320/)
+assert.match($('.ig-goal').textContent, /2,200/)
+assert.match($('.ig-goal').textContent, /0.0120/)
+await click('[data-ig="vote"][data-value="1"]')
+assert.equal(sample.feedback, 1)
+await click('[data-ig="vote"][data-value="1"]')
+assert.equal(sample.feedback, undefined)
+type('.ig-alias input', '<img src=x onerror=oops()>')
+await click('[data-ig="alias"]')
+assert.match($('.ig-goal').textContent, /<img/)
+assert.ok(!$('#insightBody img'))
+await click('[data-ig="tab"][data-value="models"]')
+assert.match($('.ig-metrics').textContent, /확인 1 \/ 2/)
+assert.match($('.ig-metrics').textContent, /3,320/)
+await field('scope', 'workspace')
+assert.match($('#insightBody').textContent, /20,124/)
+assert.doesNotMatch($('#insightBody').textContent, /3,320/)
+assert.ok(!$('.ig-tabs') && !$('.ig-vote') && !$('[data-ig="analyze"]'))
+await field('days', '7')
+assert.equal(last.insights.days, 7)
+await click('#insights > summary')
+await click('#insights > summary')
+assert.equal(last.insights.scope, 'governor')
+assert.doesNotMatch($('#insightBody').textContent, /20,124/)
+await field('role', 'execute')
+assert.match($('#insightBody').textContent, /필터에 맞는 기록이 없습니다/)
+await field('role', 'ask')
+await field('kind', 'analysis')
+const drafts = outbound.filter((n) => n === 'draft').length
+await click('[data-ig="tab"][data-value="analysis"]')
+assert.equal(outbound.filter((n) => n === 'draft').length, drafts)
+await click('[data-ig="analyze"]')
+assert.equal(outbound.filter((n) => n === 'draft').length, drafts + 1)
+assert.equal(last.reportRequest.goal, undefined)
+assert.equal(last.reportRequest.kind, 'analysis')
+assert.equal(last.reportRequest.role, 'ask')
+assert.equal(last.reportRequest.days, 7)
+assert.equal($('#transient').textContent, answerBefore)
+assert.equal($('#goal').value, goalBefore)
+assert.match($('.ig-report').textContent, /<img/)
+assert.ok(!$('.ig-report img'))
+assert.ok($('#busy').hidden)
+last.analysisFail = true
+await click('[data-ig="analyze"]')
+assert.match($('.ig-error').textContent, /계획 도우미/)
+assert.equal($('[data-ig="analyze"]').disabled, false)
+assert.doesNotMatch($('[data-ig="analyze"]').textContent, /분석 중/)
+delete last.analysisFail
+let resolveSessions
+last.holdSessions = new Promise((done) => {
+  resolveSessions = done
+})
+await field('scope', 'workspace')
+await field('scope', 'governor')
+resolveSessions()
+await wait()
+assert.doesNotMatch($('#insightBody').textContent, /20,124/)
+delete last.holdSessions
+await click('#insights > summary')
+
 assert.match($('#transient details').textContent, /백그라운드/)
 assert.match($('#transient').textContent, /src\/Orders.ts:12–25/)
 assert.match($('#transient').textContent, /실행하지 않음/)
@@ -392,5 +545,5 @@ await click('[data-action="report"]')
 assert.match(last.report, /abc123/)
 dom.window.close()
 console.log(
-  'OK · review scope, excerpts, project choice, privacy, XSS, planning, accounts, handoff, history and locales'
+  'OK · review scope, excerpts, project choice, privacy, XSS, planning, accounts, handoff, history, model insights, workspace scope, AI analysis and locales'
 )

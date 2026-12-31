@@ -19,11 +19,16 @@ import { LaunchGate, checkPolicy, hostBusy } from './gate.ts'
 import type { Port } from './engine.ts'
 import { draft, prepare } from './planning.ts'
 import { reviewFor, reviewTrace } from './review.ts'
-import { plannerRoute, planningPolicy, canPlan } from './router.ts'
+import { plannerRoute, planningPolicy, canPlan, kindFor } from './router.ts'
 import { askOrca } from './orca-planner.ts'
 import { PlannerJobs } from './planner-jobs.ts'
 import { plannerFiles } from './planner-runtime.ts'
-import type { Plan } from './types.ts'
+import type { Plan, Preview } from './types.ts'
+import { areaKey, executionActivity, topicFor, who } from './activity.ts'
+import type { Activity } from './activity.ts'
+import { period, reportData, reportPrompt, since } from './insights.ts'
+import { workspaceView } from './meter.ts'
+import { Journal } from './journal.ts'
 
 const fingerprint = (s: Source) =>
   createHash('sha256')
@@ -49,6 +54,30 @@ const plannerJobs = new PlannerJobs()
 
 export default function activate(orca: OrcaWorkerApi) {
   alive = true
+  const journal = new Journal(orca.storage)
+  const recaps = new Map<string, { digest: string; answer: string; route: string; id: string }>()
+  const historyAllowed = () =>
+    orca.grantedCapabilities.includes('history:read') && orca.host.has('agent.listSessions')
+  const sessionList = async (s: Source) => {
+    if (!historyAllowed()) throw Error('NO_HISTORY')
+    await focused(fingerprint(s))
+    return await orca.host
+      .call(
+        'agent.listSessions',
+        { workspaceId: s.id, limit: 200 },
+        { signal: AbortSignal.timeout(6000) }
+      )
+      .catch(() => {
+        throw Error('NO_HISTORY')
+      })
+  }
+  // Perform history lookups outside the checkpoint lock. If another job starts
+  // before the host replies, defer the merge until the next explicit refresh.
+  const measureSession = async (s: Source) => {
+    const raw = await sessionList(s)
+    if (locked.has(fingerprint(s))) return
+    await guard(s, () => journal.reconcile(fingerprint(s), s.id, raw))
+  }
   const load = async (s: Source): Promise<Book> => {
     const data = await orca.storage.get(recordKey(s))
     return data && Array.isArray(object(data).history) && Array.isArray(object(data).stats)
@@ -136,6 +165,11 @@ export default function activate(orca: OrcaWorkerApi) {
       throw e
     }
     if (!alive) return
+    const activity = b.run && executionActivity(b.run)
+    if (activity) {
+      await journal.remember(key, activity)
+      if (historyAllowed() && !active(b.run!.phase)) void measureSession(s).catch(() => {})
+    }
     if (b.run && active(b.run.phase)) {
       if (!running.has(key)) {
         running.set(key, s)
@@ -228,6 +262,10 @@ export default function activate(orca: OrcaWorkerApi) {
     cancelled: (id) => !alive || cancelled.has(id),
     save: report
   }
+  const executionPort = async (s: Source, p?: Preview | null): Promise<Port> => ({
+    ...port,
+    experience: await journal.learn(fingerprint(s), p?.context?.root)
+  })
   function schedule() {
     if (!alive || timer || running.size === 0) return
     timer = setTimeout(() => {
@@ -242,7 +280,7 @@ export default function activate(orca: OrcaWorkerApi) {
               signal()
               return
             }
-            await tick(port, s, b)
+            await tick(await executionPort(s, b.run.preview), s, b)
           })
           .catch(() => {
             running.delete(key)
@@ -325,6 +363,49 @@ export default function activate(orca: OrcaWorkerApi) {
     return getProviders(s, x.fresh === true)
   })
   on('book', async (x) => load(await focused(str(x.workspace))))
+  on('insights', async (x) => {
+    if (!str(x.workspace)) throw Error('FOCUS_CHANGED')
+    const s = await focused(str(x.workspace)),
+      key = fingerprint(s)
+    if (x.scope === 'workspace') {
+      const raw = await sessionList(s)
+      const book = await journal.read(key)
+      await focused(key)
+      const view = workspaceView(raw, s.id, book.rows, since(period(x.days)))
+      const offset = Number.isSafeInteger(x.offset)
+        ? Math.max(0, Math.min(Number(x.offset), view.sessions.length))
+        : 0
+      return {
+        ...view,
+        total: view.sessions.length,
+        sessions: view.sessions.slice(offset, offset + 12),
+        offset,
+        scope: 'workspace'
+      }
+    }
+    const available = historyAllowed()
+    let historyError = false
+    if (
+      available &&
+      !locked.has(key) &&
+      (await journal.read(key)).rows.some(
+        (a) => a.stage === 'execute' && !a.usage?.total && a.outcome !== 'unconfirmed'
+      )
+    ) {
+      try {
+        await measureSession(s)
+      } catch {
+        historyError = true
+      }
+    }
+    await focused(key)
+    return { ...(await journal.view(key, x)), available, historyError, scope: 'governor' }
+  })
+  on('annotate', async (x) => {
+    if (!str(x.workspace)) throw Error('FOCUS_CHANGED')
+    const s = await focused(str(x.workspace))
+    return guard(s, () => journal.annotate(fingerprint(s), x))
+  })
   on('usage', async (x) => {
     const s = await focused(str(x.workspace))
     return cache.get(fingerprint(s))?.data || []
@@ -378,7 +459,8 @@ export default function activate(orca: OrcaWorkerApi) {
     const mode = str(x.mode) as Mode
     if (!['ask', 'enhance', 'plan', 'auto'].includes(mode)) throw new Error('INVALID_MODE')
     const lang = x.lang === 'ko' ? 'ko' : 'en'
-    const goal = str(x.goal, 6001)
+    const analyze = mode === 'ask' && x.analysis === true
+    const goal = analyze ? 'Analyze model usage, speed and verified results' : str(x.goal, 6001)
     if (goal.length < 2 || goal.length > 6000) throw new Error('INVALID_GOAL')
     if (
       /-----BEGIN [A-Z ]*PRIVATE KEY-----|\b(?:sk-|gh[pousr]_|github_pat_|xox[baprs]-|AKIA)[\w-]{10,}/i.test(
@@ -402,6 +484,12 @@ export default function activate(orca: OrcaWorkerApi) {
       if (group) policy.pool = group
       if (needsWriter) await checkConsent(s, policy.autoCheck)
       const key = fingerprint(s)
+      const learned = await journal.learn(key, context.root)
+      const aggregate = analyze
+        ? reportData((await journal.read(key)).rows, period(x.days), x.kind, x.role)
+        : []
+      if (analyze && !aggregate.length) throw Error('NO_INSIGHTS')
+      const analysisPrompt = analyze ? reportPrompt(aggregate, lang) : ''
       const files = await plannerFiles(s, providers, policy.planner, policy.blocked)
       const planningProviders = providers.filter((p) => files.has(p.id))
       const planner = plannerRoute({
@@ -410,11 +498,32 @@ export default function activate(orca: OrcaWorkerApi) {
         lang,
         policy,
         providers: planningProviders,
-        stats: b.stats
+        stats: b.stats,
+        experience: learned
       })
+      if (analyze && !planner) throw Error('NO_ANALYST')
+      const digest = analyze
+        ? createHash('sha256')
+            .update(
+              JSON.stringify([
+                analysisPrompt,
+                policy,
+                planner?.agent,
+                planner?.model,
+                planner?.effort,
+                planner?.account?.key
+              ])
+            )
+            .digest('hex')
+        : ''
+      const cached = recaps.get(key)
+      if (analyze && cached && cached.digest === digest) {
+        await journal.reuse(key, cached.id)
+        return { answer: cached.answer, route: cached.route, id: cached.id, cached: true }
+      }
       const saved = object(await orca.storage.get('prefs.' + fingerprint(s)))
       const reading =
-        mode === 'ask'
+        mode === 'ask' && !analyze
           ? await reviewFor(
               s,
               context,
@@ -435,11 +544,12 @@ export default function activate(orca: OrcaWorkerApi) {
         lang: lang as 'ko' | 'en',
         policy,
         source: s,
-        context: reading?.context || context,
-        review: reading?.review,
+        context: analyze ? { ...context, choices: [] } : reading?.context || context,
+        review: analyze ? { enabled: false, origin: 'workspace' as const, files: [] } : reading?.review,
         planningProviders,
         providers,
-        stats: b.stats
+        stats: b.stats,
+        experience: learned
       }
       const memo = advice.get(key)
       const cacheKey = JSON.stringify([
@@ -473,72 +583,129 @@ export default function activate(orca: OrcaWorkerApi) {
           throw Error('REVIEW_REQUIRED')
       }
       let attempted = false
-      let p = matching
-        ? prepare(params, memo.plan)
-        : await draft(params, signal, async (source, route, prompt) => {
-            await safe()
-            if (!route.account) throw Error('ACCOUNT_UNAVAILABLE')
-            const account = route.account
-            orca.panels.post(
-              'governor.planner',
-              {
-                workspace: key,
-                name: route.name,
-                model: route.model,
-                effort: route.effort
-              },
-              { panel }
-            )
-            attempted = true
-            // Hold quota for other workspaces while Orca processes this request.
-            // The login lease covers verification and spawning the bound process.
-            claims.set(key, {
-              project: projectOf(s),
-              files: [],
-              agent: route.agent,
-              member: account.key,
-              cost: account.estimate.cost
-            })
-            try {
-              return await askOrca(
+      const attempt: { row?: Activity } = {}
+      let preview: Preview | undefined
+      try {
+        preview = matching
+          ? prepare(params, memo.plan)
+          : await draft(params, signal, async (source, route, prompt) => {
+              await safe()
+              if (!route.account) throw Error('ACCOUNT_UNAVAILABLE')
+              const account = route.account
+              orca.panels.post(
+                'governor.planner',
                 {
-                  file: files.get(route.agent) || '',
-                  account: () => accountCall(s, ['list', '--agent', route.agent]),
-                  permit: (send) =>
-                    gate.withRoute(
-                      {
-                        account: (args) => accountCall(s, args),
-                        policies: () => groups(s),
-                        host: () => cli(s.path, ['agent', 'list'], 8000, signal),
-                        refresh: () => getProviders(s, true),
-                        invalidate: () => cache.clear(),
-                        providerBusy: () => heldByOthers(s).some((c) => c.agent === route.agent),
-                        safe,
-                        changed: async () => {
-                          advice.clear()
-                        }
-                      },
-                      route,
-                      planningPolicy(policy),
-                      send
-                    ),
-                  beforeSend: async () => {
-                    if (!canPlan(route, await getProviders(s, true), policy))
-                      throw Error('ACCOUNT_CHANGED')
-                    await safe()
-                  }
+                  workspace: key,
+                  name: route.name,
+                  model: route.model,
+                  effort: route.effort
                 },
-                source,
-                route,
-                prompt,
-                signal
+                { panel }
               )
-            } finally {
-              claims.delete(key)
-              cache.clear()
-            }
-          })
+              attempted = true
+              // Hold quota for other workspaces while Orca processes this request.
+              // The login lease covers verification and spawning the bound process.
+              claims.set(key, {
+                project: projectOf(s),
+                files: [],
+                agent: route.agent,
+                member: account.key,
+                cost: account.estimate.cost
+              })
+              try {
+                return await askOrca(
+                  {
+                    file: files.get(route.agent) || '',
+                    sent: () => {
+                      const id = randomUUID()
+                      attempt.row = {
+                        id,
+                        goal: id,
+                        at: Date.now(),
+                        ms: 0,
+                        stage: analyze ? 'insight' : mode,
+                        topic: analyze ? 'insight' : topicFor(goal),
+                        kind: analyze ? 'analysis' : kindFor(goal),
+                        area: areaKey(params.context.root),
+                        ...who(route),
+                        outcome: 'failed'
+                      }
+                    },
+                    usage: (u) => {
+                      if (attempt.row) attempt.row.usage = u
+                    },
+                    account: () => accountCall(s, ['list', '--agent', route.agent]),
+                    permit: (send) =>
+                      gate.withRoute(
+                        {
+                          account: (args) => accountCall(s, args),
+                          policies: () => groups(s),
+                          host: () => cli(s.path, ['agent', 'list'], 8000, signal),
+                          refresh: () => getProviders(s, true),
+                          invalidate: () => cache.clear(),
+                          providerBusy: () => heldByOthers(s).some((c) => c.agent === route.agent),
+                          safe,
+                          changed: async () => {
+                            advice.clear()
+                          }
+                        },
+                        route,
+                        planningPolicy(policy),
+                        send
+                      ),
+                    beforeSend: async () => {
+                      if (!canPlan(route, await getProviders(s, true), policy))
+                        throw Error('ACCOUNT_CHANGED')
+                      await safe()
+                    }
+                  },
+                  source,
+                  route,
+                  analysisPrompt || prompt,
+                  signal
+                )
+              } catch (e) {
+                if (attempt.row && e instanceof Error) {
+                  if (e.message === 'TIMEOUT') attempt.row.outcome = 'timeout'
+                  else if (e.message === 'UNCONFIRMED_ANSWER') attempt.row.outcome = 'unconfirmed'
+                }
+                throw e
+              } finally {
+                claims.delete(key)
+                cache.clear()
+              }
+            })
+      } finally {
+        if (attempt.row) {
+          const row = attempt.row
+          row.ms = Math.max(0, Date.now() - row.at)
+          if (signal.aborted) row.outcome = 'cancelled'
+          else if (preview) {
+            if (preview.plan.plannerRoute && !preview.plan.note) row.outcome = 'answered'
+            preview.plan.traceId = row.id
+            if (row.usage?.total) preview.plan.measuredTokens = row.usage.total
+          }
+          await journal.remember(key, row)
+        }
+      }
+      let p = preview
       if (signal.aborted) throw new Error('ABORTED')
+      if (matching && p.plan.traceId) {
+        await journal.reuse(key, p.plan.traceId)
+        p = { ...p, plan: { ...p.plan, reused: true } }
+      }
+      if (analyze) {
+        await focused(key)
+        checkPolicy(policy, await groups(s))
+        const route = [planner?.name, planner?.model, planner?.effort].filter(Boolean).join(' · ')
+        const answer = p.plan.note || p.plan.answer || ''
+        const id = attempt.row?.id || ''
+        if (answer && attempt.row?.outcome === 'answered') {
+          recaps.set(key, { digest, answer, route, id })
+          if (recaps.size > 8) recaps.delete(recaps.keys().next().value!)
+        }
+        return { answer, route, id, refreshUsage: attempted }
+      }
       // Only an actionable plan needs fresh writer routes before we return.
       // Ask and Enhance can display the reply while usage refreshes in the panel.
       if (attempted && needsWriter) {
@@ -567,7 +734,7 @@ export default function activate(orca: OrcaWorkerApi) {
     const s = await focused(str(x.workspace))
     return guard(s, async () => {
       const b = await load(s)
-      await start(port, s, b, str(x.key, 100), x.reviewed === true)
+      await start(await executionPort(s, b.preview), s, b, str(x.key, 100), x.reviewed === true)
       return b
     })
   })
@@ -579,7 +746,7 @@ export default function activate(orca: OrcaWorkerApi) {
       const b = await load(s)
       if (!b.run || b.run.id !== x.run || b.run.launches !== x.launches) throw Error('STALE_PLAN')
       cancelled.delete(b.run.id)
-      await recover(port, s, b, b.run.id)
+      await recover(await executionPort(s, b.run.preview), s, b, b.run.id)
       return b
     })
   })
@@ -606,6 +773,8 @@ export default function activate(orca: OrcaWorkerApi) {
       if (b.run && active(b.run.phase)) throw new Error('ALREADY_ACTIVE')
       if (x.history === true) {
         advice.delete(fingerprint(s))
+        recaps.delete(fingerprint(s))
+        await journal.forget(fingerprint(s))
         await orca.storage.delete(recordKey(s))
         orca.panels.post('governor.update', { workspace: fingerprint(s) })
         return initialBook()

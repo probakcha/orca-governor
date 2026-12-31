@@ -1,3 +1,5 @@
+import { adjustment, roleFor } from './insights.ts'
+import type { Experience } from './insights.ts'
 import { object, list, str, safeId, safeModel, say } from './types.ts'
 import type {
   Kind,
@@ -141,6 +143,7 @@ export type RouteInput = {
   lang: Lang
   providers: Provider[]
   stats: Metric[]
+  experience?: Experience
   planning?: Mode
   retry?: Route
   avoid?: string
@@ -179,7 +182,26 @@ export function routeFor(x: RouteInput): Route | null {
       if (x.planning && /orchestrator/i.test(m.id)) continue
       const effort = level(m, target, p.effort)
       if (p.effort && !effort) continue
-      const history = x.stats.find((s) => s.key === metricKey(kind, a.id, m.id, effort))
+      const learned = adjustment(
+        x.experience || [],
+        {
+          role: x.planning ? roleFor(x.planning) : 'execute',
+          kind,
+          depth: raw,
+          agent: a.id,
+          model: m.id,
+          effort
+        },
+        p.strategy
+      )
+      // The legacy observations contain execution data only. Never mistake
+      // an implementation check for a rating of a background reply.
+      const history = !x.planning
+        ? x.stats.find((s) => s.key === metricKey(kind, a.id, m.id, effort))
+        : undefined
+      // Older books have no project root, task depth or role. Keep their
+      // quota estimates, but use only scoped outcomes for v3 preference.
+      const legacy = x.experience === undefined ? history : undefined
       const decision = chooseAccount({
         provider: a,
         model: m,
@@ -220,10 +242,11 @@ export function routeFor(x: RouteInput): Route | null {
       if (quota !== null && quota <= 20) score -= 12
       if (x.retry && x.retry.agent === a.id && x.retry.model === m.id && x.retry.effort === effort)
         score -= 12
-      if (history && history.counts >= 3)
-        score += Math.min(10, history.counts) * ((2 * history.passed) / history.counts - 1)
-      if (history && history.counts >= 3 && history.duration > 0) {
-        const typical = history.duration / history.counts
+      if (learned) score += learned.value
+      else if (legacy && legacy.counts >= 3)
+        score += Math.min(10, legacy.counts) * ((2 * legacy.passed) / legacy.counts - 1)
+      if (!learned && legacy && legacy.counts >= 3 && legacy.duration > 0) {
+        const typical = legacy.duration / legacy.counts
         score -= Math.min(p.pool?.strategy === 'performance' ? 12 : 5, typical / 120)
       }
       if (p.pool?.strategy === 'performance' && strong) score += 6
@@ -245,6 +268,7 @@ export function routeFor(x: RouteInput): Route | null {
         route: {
           agent: a.id,
           name: a.name,
+          depth: raw,
           model: m.id,
           effort,
           remaining: quota,
@@ -254,13 +278,50 @@ export function routeFor(x: RouteInput): Route | null {
             quota === null
               ? say(lang, '잔여량 미확인', 'Quota unknown')
               : say(lang, `${quota}% 남음`, `${quota}% left`),
-            history && history.counts >= 3
-              ? say(
-                  lang,
-                  `검증 ${history.passed}/${history.counts}건 통과`,
-                  `${history.passed}/${history.counts} checks passed`
-                )
-              : ''
+            learned
+              ? [
+                  say(
+                    lang,
+                    `유사 작업 ${learned.samples}건 반영`,
+                    `${learned.samples} similar calls considered`
+                  ),
+                  learned.qualityN >= 5
+                    ? say(
+                        lang,
+                        (x.planning ? '긍정 평가 ' : '검사 통과 ') +
+                          learned.good +
+                          '/' +
+                          learned.qualityN,
+                        learned.good +
+                          '/' +
+                          learned.qualityN +
+                          (x.planning ? ' positive ratings' : ' checks passed')
+                      )
+                    : '',
+                  learned.ms
+                    ? say(
+                        lang,
+                        `중앙값 ${Math.round(learned.ms / 1000)}초`,
+                        `Median ${Math.round(learned.ms / 1000)}s`
+                      )
+                    : '',
+                  learned.per
+                    ? say(
+                        lang,
+                        (x.planning ? '응답당 ' : '통과당 ') + learned.per + '토큰',
+                        learned.per + (x.planning ? ' tokens/reply' : ' tokens/pass')
+                      )
+                    : ''
+                ]
+                  .filter(Boolean)
+                  .join(' · ')
+              : legacy && legacy.counts >= 3
+                ? say(
+                    lang,
+                    `검증 ${legacy.passed}/${legacy.counts}건 통과`,
+                    `${legacy.passed}/${legacy.counts} checks passed`
+                  )
+                : ''
           ]
             .filter(Boolean)
             .join(' · ')
@@ -286,7 +347,7 @@ export function planningPolicy(p: Preferences): Preferences {
   }
 }
 export function plannerRoute(
-  x: Pick<RouteInput, 'goal' | 'lang' | 'providers' | 'policy' | 'stats'> & { mode: Mode }
+  x: Pick<RouteInput, 'goal' | 'lang' | 'providers' | 'policy' | 'stats' | 'experience'> & { mode: Mode }
 ): Route | null {
   if (x.policy.planner === 'local') return null
   return routeFor({

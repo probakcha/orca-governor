@@ -1,3 +1,4 @@
+import type { Experience } from './insights.ts'
 import { randomUUID } from 'node:crypto'
 import { active, object, list, str, say } from './types.ts'
 import type { Context, Preview, Book, Run, Phase, Evidence, Provider, Route, Source } from './types.ts'
@@ -8,6 +9,7 @@ import { canRun, observe, rememberCost } from './allocation.ts'
 import type { Checkpoint } from './types.ts'
 
 export type Port = {
+  experience?: Experience
   context: (s: Source, goal: string, readOnly?: boolean) => Promise<Context>
   providers: (s: Source) => Promise<Provider[]>
   call: (s: Source, args: string[]) => Promise<unknown>
@@ -210,6 +212,7 @@ async function sendOnce(port: Port, s: Source, book: Book, r: Run) {
     return port.save(s, book)
   }
   try {
+    r.sentDispatch = r.lastDispatch
     const reply = receipt(await port.call(s, launchArgs(s, r.route, taskPrompt(r))))
     r.session = reply.session
     r.handle = reply.handle
@@ -250,7 +253,7 @@ export async function start(port: Port, s: Source, b: Book, key: string, reviewe
   if (!first?.route) throw Error('NO_ROUTE')
   if (!available(first.route, catalog, p)) {
     if (reviewed || !first.route.account || p.mode !== 'auto' || !p.policy.pool) throw Error('NO_ROUTE')
-    const replacement = reroute(p, first, catalog, b)
+    const replacement = reroute(port, p, first, catalog, b)
     if (!replacement) throw Error('NO_ROUTE')
     first.route = replacement
   }
@@ -267,7 +270,7 @@ export async function start(port: Port, s: Source, b: Book, key: string, reviewe
         !reviewed &&
         first.route.remaining - first.route.account.reserve < first.route.account.estimate.cost
       ) {
-        const replacement = reroute(p, first, catalog, b)
+        const replacement = reroute(port, p, first, catalog, b)
         if (!replacement) throw Error('NO_ROUTE')
         first.route = replacement
       }
@@ -389,6 +392,7 @@ export function progress(raw: unknown) {
   }
 }
 function reroute(
+  port: Port,
   p: Preview,
   step: Preview['tasks'][number],
   catalog: Provider[],
@@ -398,6 +402,7 @@ function reroute(
   limited = false
 ) {
   const route = routeFor({
+    experience: port.experience,
     goal: p.plan.goal + ' ' + step.title,
     kind: step.kind,
     policy: p.policy,
@@ -447,7 +452,9 @@ async function finishStep(port: Port, s: Source, b: Book, r: Run, answer: string
   const collision = conflict(ctx, p) || ctx.concurrent > 0
   const limit = report.status === 'limited'
   const onHold = r.pause || port.cancelled(r.id) || collision || report.status === 'blocked' || limit
+  const checkStarted = Date.now()
   const local = onHold ? [] : await port.verify(s, ctx, p)
+  const checkMs = Date.now() - checkStarted
   const evidence = local.map((e) => ({ ...e, info: redact(e.info, 380) }))
   const good = report.status === 'done' && report.claims.length > 0 && evidence.every((e) => e.ok)
   const tested = p.policy.check !== 'diff' && evidence.some((e) => e.ok && e.name !== 'git diff --check')
@@ -468,6 +475,8 @@ async function finishStep(port: Port, s: Source, b: Book, r: Run, answer: string
   }
   r.results.push({
     number: r.index + 1,
+    dispatch: r.lastDispatch,
+    ...(local.length ? { checkMs } : {}),
     outcome: report.status,
     summary,
     decisions: report.decisions.map((t) => redact(t, 160)),
@@ -593,7 +602,7 @@ async function finishStep(port: Port, s: Source, b: Book, r: Run, answer: string
   r.recovery = 'checkpoint'
   await port.save(s, b)
   const next = good ? p.tasks[r.index + 1] : step
-  const route = reroute(p, next, catalog || [], b, r.route, !good, limit)
+  const route = reroute(port, p, next, catalog || [], b, r.route, !good, limit)
   if (!route) {
     held(r, new Error('ACCOUNT_UNAVAILABLE'))
     return
@@ -753,7 +762,7 @@ export async function recover(port: Port, s: Source, b: Book, id: string) {
       .slice()
       .reverse()
       .find((v) => v.number === pt.next + 1)?.route || r.route
-  const route = reroute(p, p.tasks[pt.next], providers, b, prev, pt.retry, limited)
+  const route = reroute(port, p, p.tasks[pt.next], providers, b, prev, pt.retry, limited)
   if (!route) throw Error('NO_ROUTE')
   if (r.index !== pt.next) r.signatures = []
   r.index = pt.next

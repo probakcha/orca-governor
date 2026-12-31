@@ -63,6 +63,30 @@ let changedTimer,
   refreshSerial = 0
 function errorText(code) {
   const map = {
+    PRIVATE_LABEL: [
+      '이름에는 경로, 계정, 키를 넣지 마세요.',
+      'Keep paths, accounts and keys out of names.'
+    ],
+    NO_INSIGHTS: [
+      '선택한 범위에서 분석할 호출을 찾지 못했습니다.',
+      'No calls to analyze in this selection.'
+    ],
+    NO_HISTORY: [
+      'Orca가 세션 기록을 제공하지 않았습니다. 권한과 연결을 확인하세요.',
+      'Session history is unavailable. Check the connection and permission.'
+    ],
+    INSIGHTS_STORAGE: [
+      '기록을 읽거나 저장하지 못했습니다. 저장 공간을 확인하세요.',
+      'Could not access records. Check storage space.'
+    ],
+    RECORD_CHANGED: [
+      '기록이 변경되었습니다. 새로고침하세요.',
+      'This record changed. Refresh and try again.'
+    ],
+    NO_ANALYST: [
+      '사용 가능한 계획 도우미가 없습니다. 실행 설정과 한도를 확인하세요.',
+      'No planner is available. Check your settings and reserve.'
+    ],
     GROUP_CHANGED: [
       '계정 설정이 변경됐어요. 새로고침하고 다시 계획하세요.',
       'Account settings changed. Refresh and re-plan.'
@@ -156,7 +180,16 @@ async function request(name, data = {}, signal) {
 function active() {
   return ['running', 'waiting', 'launching', 'checking'].includes(book.run?.phase)
 }
+const insights = window.createGovernorInsights({
+  t,
+  esc,
+  request,
+  errorText,
+  analyze,
+  locked: () => busy || !ready || !!groupEdit || active()
+})
 function updateControls() {
+  insights.controls()
   const count = $('goal').value.trim().length
   $('count').textContent = count ? count.toLocaleString() + ' / 6,000' : ''
   $('submit').disabled = $('enhance').disabled = !ready || busy || !!groupEdit || active() || count < 2
@@ -183,6 +216,7 @@ function updateControls() {
 }
 function renderBase() {
   document.documentElement.lang = lang
+  insights.bind(snapshot?.workspace.id || '', lang)
   $('locale').textContent = t('EN', '한국어')
   for (const [id, title] of [
     ['reload', t('새로고침', 'Refresh')],
@@ -419,6 +453,15 @@ function renderSettings() {
         fold(t('사용할 에이전트', 'Allowed agents'), pick),
       expanded
     ) +
+    (askDelete
+      ? msg(
+          t(
+            '이 작업 공간의 Governor 계획, 실행 기록, 모델 성과와 평가를 삭제합니다. Orca 세션은 유지됩니다.',
+            'Clears Governor plans, runs, performance and ratings in this workspace. Orca sessions are kept.'
+          ),
+          true
+        )
+      : '') +
     '<div class="line wrap spread section">' +
     button(
       'clear',
@@ -930,11 +973,27 @@ function drawRoute(r, background = false) {
     '</small>'
   )
 }
+function usageLink(p) {
+  const id = p.plan.traceId
+  return id
+    ? '<button class="bare ig-link" data-usage="' +
+        esc(id) +
+        '">' +
+        (p.plan.reused
+          ? t('응답 재사용', 'Reused reply')
+          : p.plan.measuredTokens
+            ? Number(p.plan.measuredTokens).toLocaleString(lang) + t(' 토큰', ' tokens')
+            : t('사용량 보기', 'View usage')) +
+        ' · #' +
+        esc(id.slice(0, 6)) +
+        '</button>'
+    : ''
+}
 function plannerDetails(p) {
   const r = p.plan.plannerRoute
-  if (!r) return ''
+  if (!r) return usageLink(p)
   const title = [t('계획 도우미', 'Planner'), r.name, r.model, r.effort].filter(Boolean).join(' · ')
-  return fold(title, drawRoute(r, p.plan.background))
+  return fold(title, drawRoute(r, p.plan.background)) + usageLink(p)
 }
 function tasks(p, done = 0) {
   return p.tasks
@@ -1166,6 +1225,7 @@ async function refresh(fresh = false) {
     snapshot = s
     book = s.book
     renderBase()
+    if (fresh) insights.invalidate()
     setBusy(t('모델 및 잔여량 확인 중', 'Checking models and quota'))
     const data = await request('catalog', { fresh })
     if (id !== epoch) return
@@ -1192,6 +1252,7 @@ async function readBook() {
     book = b
     renderWork()
     if (changed) {
+      if (!active()) insights.invalidate()
       const providers = await request('usage')
       if (w === snapshot?.workspace.id && id === refreshSerial && providers?.length) {
         snapshot.providers = providers
@@ -1233,23 +1294,12 @@ async function updatePlannerUsage() {
   renderInventory()
   if ($('settings').hidden) renderSettings()
 }
-async function compose(type) {
-  const goal = effectiveGoal()
-  if (goal.length < 2 || goal.length > 6000) throw new Error('INVALID_GOAL')
-  const id = epoch
-  showExtra()
-  controller = new AbortController()
-  setBusy(
-    type === 'ask'
-      ? t('프로젝트와 관련 자료를 확인하고 있어요', 'Checking the project and relevant evidence')
-      : t('요청을 분석하고 있어요', 'Analyzing the request'),
-    true
-  )
+async function awaitDraft(payload, id) {
   const signal = controller.signal
   const started = Date.now()
   let reply = await request(
     'draft',
-    { mode: type, lang, goal, policy, groupRevision: snapshot.groups?.revision || '' },
+    { lang, policy, groupRevision: snapshot.groups?.revision || '', ...payload },
     signal
   )
   // A continuation carries no question or policy, so a slow response can never
@@ -1263,6 +1313,39 @@ async function compose(type) {
     reply = await request('draftWait', { ticket: reply.pending }, signal)
   }
   if (id !== epoch || signal.aborted) return
+  return reply
+}
+async function analyze(filters) {
+  if (busy || groupEdit || active() || !ready) return
+  const id = epoch
+  controller = new AbortController()
+  setBusy(t('모델 성과를 분석하고 있어요', 'Analyzing model performance'), true)
+  try {
+    const result = await awaitDraft({ ...filters, mode: 'ask', analysis: true }, id)
+    if (result?.refreshUsage) void updatePlannerUsage().catch(() => {})
+    return result
+  } finally {
+    if (id === epoch) {
+      controller = null
+      setBusy()
+    }
+  }
+}
+async function compose(type) {
+  const goal = effectiveGoal()
+  if (goal.length < 2 || goal.length > 6000) throw new Error('INVALID_GOAL')
+  const id = epoch
+  showExtra()
+  controller = new AbortController()
+  setBusy(
+    type === 'ask'
+      ? t('프로젝트와 관련 자료를 확인하고 있어요', 'Checking the project and relevant evidence')
+      : t('요청을 분석하고 있어요', 'Analyzing the request'),
+    true
+  )
+  const reply = await awaitDraft({ mode: type, goal }, id)
+  if (!reply) return
+  insights.invalidate()
   const { preview: p, trace, providers, refreshUsage } = reply
   if (refreshUsage) void updatePlannerUsage().catch(() => {})
   if (providers) {
@@ -1276,7 +1359,7 @@ async function compose(type) {
       p.context.choices?.length
         ? t('어느 프로젝트를 살펴볼까요?', 'Which project should I review?')
         : p.plan.note || p.plan.answer,
-      reviewDetails(p, trace)
+      reviewDetails(p, trace) + usageLink(p)
     )
     return
   }
@@ -1411,6 +1494,7 @@ async function action(a) {
         return
       }
       await request('clear', { history: true })
+      insights.reset()
       askDelete = false
       undo = ''
       $('goal').value = ''
@@ -1474,6 +1558,10 @@ async function action(a) {
 document.addEventListener('click', (event) => {
   const btn = event.target.closest('button')
   if (!btn || btn.disabled) return
+  if (btn.dataset.usage) {
+    insights.jump(btn.dataset.usage)
+    return
+  }
   if (btn.dataset.project && !busy && mode === 'ask') {
     void handle(async () => {
       const goal = effectiveGoal() + '\n' + t('대상 폴더 · ', 'Target folder · ') + btn.dataset.project

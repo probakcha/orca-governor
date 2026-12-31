@@ -50,6 +50,244 @@
     --bad: #ff9495;
   }
 }
+/* Performance is a single disclosure on the main panel. */
+#insightBody {
+  margin: 4px 0 15px;
+  font-size: 12px;
+  font-variant-numeric: tabular-nums;
+  container-type: inline-size;
+}
+#insightBody [aria-busy='true'] {
+  cursor: progress;
+}
+#insightBody button,
+#insightBody select,
+#insightBody input {
+  font-size: 11.5px;
+  min-width: 0;
+  min-height: 30px;
+  padding: 5px 7px;
+}
+#insightBody .ig-refresh {
+  width: 30px;
+  flex: none;
+}
+#insightBody .ig-refresh svg {
+  width: 14px;
+  height: 14px;
+}
+.ig-controls,
+.ig-tabs,
+.ig-vote,
+.ig-alias,
+.ig-paging {
+  display: flex;
+  align-items: center;
+  gap: 5px;
+}
+.ig-controls select {
+  flex: 1;
+  max-width: 100%;
+}
+.ig-controls select[data-ig-field='scope'] {
+  flex: 1.65;
+}
+.ig-tabs {
+  margin: 10px 0 0;
+  background: var(--muted);
+  padding: 3px;
+  border-radius: 9px;
+  gap: 2px;
+}
+#insightBody .ig-tabs button {
+  flex: 1;
+  color: var(--sub);
+  border: 1px solid transparent;
+  padding: 5px 2px;
+}
+#insightBody .ig-tabs button[aria-pressed='true'] {
+  background: var(--card);
+  color: var(--ink);
+  border-color: var(--line);
+  box-shadow: 0 1px 2px #00000008;
+}
+#insightBody .ig-filters summary {
+  color: var(--sub);
+  font-size: 11.5px;
+  font-weight: 500;
+}
+#insightBody .ig-filters[open] {
+  margin-bottom: 12px;
+}
+.ig-metrics {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 1px;
+  margin: 7px 0 10px;
+  border: 1px solid var(--line);
+  border-radius: var(--radius);
+  overflow: hidden;
+  background: var(--line);
+}
+.ig-metrics > div {
+  background: var(--card);
+  padding: 10px 12px;
+  display: flex;
+  flex-direction: column;
+  align-items: start;
+}
+.ig-metrics strong {
+  color: var(--ink);
+  font-size: 18px;
+  letter-spacing: -0.035em;
+  line-height: 1.45;
+}
+.ig-metrics > div:first-child strong {
+  color: var(--teal);
+}
+#insightBody small {
+  display: block;
+  font-size: 11px;
+  line-height: 1.45;
+}
+#insightBody h3 {
+  font-size: 12px;
+  margin: 15px 0 4px;
+}
+.ig-model,
+.ig-goal,
+.ig-session,
+.ig-call {
+  border-bottom: 1px solid var(--line);
+  margin: 0;
+}
+#insightBody .ig-model > summary,
+#insightBody .ig-goal > summary {
+  padding: 10px 3px;
+  gap: 10px;
+}
+#insightBody .ig-model > summary > span,
+#insightBody .ig-goal > summary > span {
+  flex: 1;
+  min-width: 0;
+}
+.ig-bar {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) auto;
+  gap: 6px;
+  text-align: left;
+}
+.ig-bar > span:nth-child(2) {
+  text-align: right;
+}
+.ig-bar progress {
+  appearance: none;
+  display: block;
+  grid-column: 1/-1;
+  width: 100%;
+  height: 4px;
+  border: none;
+  background: var(--muted);
+  border-radius: 4px;
+  accent-color: var(--teal);
+}
+.ig-bar progress::-webkit-progress-bar {
+  background: var(--muted);
+  border-radius: 4px;
+}
+.ig-bar progress::-webkit-progress-value {
+  background: var(--teal);
+  border-radius: 4px;
+}
+.ig-kv {
+  display: flex;
+  justify-content: space-between;
+  gap: 12px;
+  align-items: baseline;
+  padding: 3px 0;
+}
+.ig-kv span {
+  color: var(--sub);
+}
+.ig-kv b {
+  font-weight: 580;
+  text-align: right;
+}
+.ig-list,
+.ig-pick,
+.ig-report {
+  margin: 8px 0 12px;
+  padding: 10px 12px;
+  background: color-mix(in srgb, var(--muted) 68%, var(--paper));
+  border-radius: var(--radius);
+}
+.ig-call,
+.ig-session {
+  padding: 8px 3px;
+}
+.ig-call:last-child {
+  border: 0;
+}
+.ig-call-top {
+  font-size: 11px;
+  font-weight: 620;
+  color: var(--teal);
+}
+.ig-vote {
+  flex-wrap: wrap;
+  margin: 5px 0;
+}
+#insightBody .ig-vote button {
+  border: 1px solid var(--line);
+  border-radius: 99px;
+  padding: 4px 12px;
+}
+#insightBody .ig-vote button[aria-pressed='true'] {
+  border-color: var(--teal);
+  color: var(--teal);
+  background: color-mix(in srgb, var(--teal) 8%, var(--paper));
+}
+.ig-alias input {
+  flex: 1;
+}
+.ig-paging {
+  justify-content: space-between;
+  margin: 10px 0;
+}
+#insightBody .ig-ai,
+.ig-link {
+  color: var(--teal);
+}
+#insightBody .ig-ai {
+  width: 100%;
+  border: 1px solid var(--teal);
+  margin-top: 8px;
+}
+.ig-report .pre {
+  margin: 9px 0;
+  font-size: 12px;
+}
+.ig-error {
+  color: var(--bad);
+  font-size: 12px;
+}
+.ig-error:not(:empty) {
+  margin: 8px 0;
+}
+@container (max-width:265px) {
+  .ig-metrics > div {
+    padding: 8px;
+  }
+  .ig-metrics strong {
+    font-size: 15px;
+  }
+  .ig-controls {
+    flex-wrap: wrap;
+  }
+  #insightBody .ig-controls select[data-ig-field='scope'] {
+    flex-basis: 100%;
+  }
+}
 body {
   margin: 0;
   min-width: 200px;

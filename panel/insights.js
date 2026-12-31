@@ -1,0 +1,852 @@
+'use strict'
+// This view has no access to the Orca bridge. The worker returns bounded
+// projections, and all provider and user text goes through the same escaper.
+window.createGovernorInsights = function ({ t, esc, request, errorText, analyze, locked }) {
+  const root = document.getElementById('insights')
+  const content = document.getElementById('insightBody')
+  const title = root.querySelector('summary')
+  let workspace = '',
+    language = '',
+    view = 'models',
+    scope = 'governor',
+    days = 30,
+    kind = '',
+    role = '',
+    offset = 0
+  let serial = 0,
+    data = null,
+    report = null,
+    wait = false,
+    find = '',
+    saving = false,
+    filters = false
+  const num = (n) => (n == null ? '—' : Number(n).toLocaleString(language))
+  const time = (ms) =>
+    ms == null
+      ? '—'
+      : ms < 1000
+        ? num(ms) + 'ms'
+        : ms < 60000
+          ? num(Math.round(ms / 100) / 10) + t('초', 's')
+          : Math.floor(ms / 60000) + t('분 ', 'm ') + Math.floor((ms / 1000) % 60) + t('초', 's')
+  const stamp = (at) =>
+    new Date(at).toLocaleString(language, {
+      month: 'short',
+      day: 'numeric',
+      hour: '2-digit',
+      minute: '2-digit',
+      hour12: false
+    })
+  const usd = (n) => (n < 0.0001 ? '<$0.0001' : '$' + n.toFixed(n < 1 ? 4 : 2))
+  const rate = (n, total) => (total ? Math.round((n / total) * 100) + '%' : '—')
+  const fraction = (n, total) => num(n) + ' / ' + num(total)
+  const tokens = (x) =>
+    x.tokens == null ? t('미확인', 'Unknown') : num(x.tokens) + t(' 토큰', ' tokens')
+  const model = (x) =>
+    x.mixed || x.usage?.mixed ? t('여러 모델', 'Multiple models') : x.usage?.model || x.model || x.agent
+  function display(key) {
+    const labels = {
+      ask: ['질문', 'Ask'],
+      plan: ['계획', 'Plan'],
+      auto: ['자동 계획', 'Auto plan'],
+      enhance: ['향상', 'Enhance'],
+      execute: ['구현', 'Implementation'],
+      insight: ['AI 분석', 'AI analysis'],
+      build: ['기능 개발', 'Features'],
+      debug: ['오류 수정', 'Debugging'],
+      docs: ['문서', 'Documentation'],
+      design: ['디자인', 'Design'],
+      test: ['테스트', 'Testing'],
+      analysis: ['분석', 'Analysis'],
+      governor: ['Governor', 'Governor'],
+      signin: ['로그인·인증', 'Sign-in'],
+      search: ['검색·조회', 'Search'],
+      billing: ['결제·정산', 'Billing'],
+      export: ['내보내기', 'Export'],
+      database: ['데이터베이스', 'Database'],
+      tests: ['검증', 'Tests'],
+      review: ['검토·개선', 'Review'],
+      speed: ['성능', 'Performance'],
+      ui: ['화면 구성', 'Interface'],
+      bug: ['오류', 'Bug'],
+      api: ['서버·API', 'API'],
+      files: ['파일', 'Files'],
+      general: ['요청', 'Request'],
+      answered: ['응답 완료', 'Answered'],
+      verified: ['검사 통과', 'Checks passed'],
+      check_failed: ['검사 실패', 'Checks failed'],
+      reported: ['완료 보고만', 'Reported only'],
+      blocked: ['결정 필요', 'Blocked'],
+      limited: ['한도 도달', 'Limit reached'],
+      failed: ['실패', 'Failed'],
+      timeout: ['시간 초과', 'Timed out'],
+      cancelled: ['취소', 'Cancelled'],
+      unconfirmed: ['결과 미확인', 'Unconfirmed'],
+      environment: ['검사 환경 문제', 'Check unavailable']
+    }
+    return Object.hasOwn(labels, key) ? t(...labels[key]) : key
+  }
+  const hint = (s) => '<p class="muted note">' + esc(s) + '</p>'
+  const btn = (name, label, value = '', on, cls = 'bare') =>
+    '<button class="' +
+    cls +
+    '" data-ig="' +
+    name +
+    '" data-value="' +
+    esc(value) +
+    '"' +
+    (on == null ? '' : ' aria-pressed="' + on + '"') +
+    '>' +
+    esc(label) +
+    '</button>'
+  const control = (name, label, values, current) =>
+    '<select aria-label="' +
+    esc(label) +
+    '" data-ig-field="' +
+    name +
+    '">' +
+    values
+      .map(
+        ([key, text]) =>
+          '<option value="' +
+          esc(key) +
+          '"' +
+          (key === current ? ' selected' : '') +
+          '>' +
+          esc(text) +
+          '</option>'
+      )
+      .join('') +
+    '</select>'
+  const metric = (caption, value, note) =>
+    '<div><small>' +
+    esc(caption) +
+    '</small><strong>' +
+    esc(value) +
+    '</strong><small>' +
+    esc(note) +
+    '</small></div>'
+  const line = (key, value) =>
+    '<div class="ig-kv"><span>' + esc(key) + '</span><b>' + esc(value) + '</b></div>'
+  const covered = (n, calls) => t('확인 ', 'Measured ') + fraction(n, calls)
+  const tokenLine = (x) =>
+    line(t('확인된 토큰', 'Known tokens'), num(x.tokens) + ' · ' + fraction(x.known, x.calls))
+  const details = (label, inside, cls = '') =>
+    '<details class="' + cls + '"><summary>' + label + '</summary>' + inside + '</details>'
+  function header() {
+    const ws = scope === 'workspace'
+    return (
+      '<div class="ig-controls">' +
+      control(
+        'scope',
+        t('표시 범위', 'Scope'),
+        [
+          ['governor', t('Governor만', 'Governor only')],
+          ['workspace', t('작업 공간 전체', 'All workspace sessions')]
+        ],
+        scope
+      ) +
+      control(
+        'days',
+        t('기간', 'Period'),
+        [
+          [1, t('오늘', 'Today')],
+          [7, t('7일', '7 days')],
+          [30, t('30일', '30 days')],
+          [0, t('전체 기간', 'All time')]
+        ],
+        days
+      ) +
+      '<button class="bare ig-refresh" data-ig="refresh" aria-label="' +
+      t('기록 새로고침', 'Refresh records') +
+      '" title="' +
+      t('새로고침', 'Refresh') +
+      '"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M20 11a8 8 0 1 0-2 6M20 4v7h-7"/></svg></button></div>' +
+      (ws
+        ? ''
+        : '<div class="ig-tabs">' +
+          [
+            ['models', t('모델 비교', 'Models')],
+            ['history', t('요청 기록', 'Requests')],
+            ['analysis', t('분석', 'Analysis')]
+          ]
+            .map(([k, l]) => btn('tab', l, k, view === k))
+            .join('') +
+          '</div>' +
+          '<details class="ig-filters"' +
+          (filters ? ' open' : '') +
+          '><summary>' +
+          esc(
+            [t('필터', 'Filters'), role && display(role), kind && display(kind)]
+              .filter(Boolean)
+              .join(' · ')
+          ) +
+          '</summary><div class="ig-controls">' +
+          control(
+            'role',
+            t('단계', 'Role'),
+            [
+              ['', t('모든 단계', 'All roles')],
+              ...['ask', 'enhance', 'plan', 'execute', 'insight'].map((v) => [v, display(v)])
+            ],
+            role
+          ) +
+          control(
+            'kind',
+            t('작업 종류', 'Task type'),
+            [
+              ['', t('모든 작업', 'All tasks')],
+              ...['build', 'debug', 'test', 'design', 'docs', 'analysis'].map((v) => [v, display(v)])
+            ],
+            kind
+          ) +
+          '</div></details>')
+    )
+  }
+  function totals(x) {
+    return (
+      '<div class="ig-metrics">' +
+      metric(t('확인된 토큰', 'Known tokens'), num(x.tokens), covered(x.known, x.calls)) +
+      metric(t('모델 호출', 'Model calls'), num(x.calls), t('재시도 ', 'Retries ') + num(x.retry)) +
+      metric(
+        t('소요 시간 중앙값', 'Median time'),
+        time(x.medianMs),
+        t('누적 ', 'Total ') + time(x.duration)
+      ) +
+      (x.launches
+        ? metric(
+            t('첫 검사 통과율', 'First-pass rate'),
+            rate(x.firstPass, x.firstTests),
+            fraction(x.firstPass, x.firstTests) + t('건', ' checks')
+          )
+        : metric(
+            t('긍정 평가율', 'Positive ratings'),
+            rate(x.positive, x.rated),
+            x.rated ? fraction(x.positive, x.rated) : t('평가 전', 'No ratings')
+          )) +
+      '</div>' +
+      (x.priced
+        ? line(
+            t('공급자 추정 비용', 'Provider estimate'),
+            usd(x.usd) + ' · ' + fraction(x.priced, x.calls)
+          )
+        : '')
+    )
+  }
+  function stats(x) {
+    return (
+      tokenLine(x) +
+      line(t('호출당 평균 토큰', 'Mean tokens per measured call'), num(x.averageTokens)) +
+      line(t('소요 시간 중앙값', 'Median time'), time(x.medianMs)) +
+      (x.launches
+        ? line(t('검사 통과', 'Passed checks'), fraction(x.verified, x.tested)) +
+          line(t('첫 시도 통과', 'First-pass checks'), fraction(x.firstPass, x.firstTests)) +
+          line(t('재시도 통과', 'Successful retries'), fraction(x.recovered, x.retry)) +
+          line(t('통과당 토큰', 'Tokens per pass'), num(x.perPass))
+        : '') +
+      (x.calls > x.launches
+        ? line(t('응답 완료', 'Completed replies'), fraction(x.replies, x.calls - x.launches)) +
+          line(t('긍정 평가', 'Positive ratings'), fraction(x.positive, x.rated)) +
+          (x.perReply ? line(t('응답당 토큰', 'Tokens per reply'), num(x.perReply)) : '') +
+          (x.perPositive
+            ? line(t('긍정 평가당 토큰', 'Tokens per positive rating'), num(x.perPositive))
+            : '')
+        : '') +
+      (x.usdPerPass ? line(t('통과당 추정 비용', 'Estimated cost per pass'), usd(x.usdPerPass)) : '') +
+      (x.usdPerReply
+        ? line(t('응답당 추정 비용', 'Estimated cost per reply'), usd(x.usdPerReply))
+        : '') +
+      (x.adopted ? line(t('구현에 사용한 계획', 'Plans used for implementation'), num(x.adopted)) : '') +
+      (x.reused ? line(t('응답 재사용', 'Replies reused'), num(x.reused)) : '') +
+      (x.failed || x.cancelled
+        ? line(
+            t('실패·미확인 / 취소', 'Failures or unconfirmed / cancelled'),
+            fraction(x.failed, x.cancelled)
+          )
+        : '') +
+      (x.priced
+        ? line(t('추정 비용', 'Estimated cost'), usd(x.usd) + ' · ' + fraction(x.priced, x.calls))
+        : '')
+    )
+  }
+  function bars(x, total, count) {
+    return (
+      '<span class="ig-bar"><span><strong>' +
+      esc(model(x)) +
+      '</strong><small>' +
+      esc(x.model || x.mixed ? [x.agent, x.effort].filter(Boolean).join(' · ') : '') +
+      '</small></span><span>' +
+      esc(num(count) + t('회', ' calls')) +
+      '<small>' +
+      esc(tokens(x)) +
+      '</small></span><progress aria-label="' +
+      t('전체 호출 중 비중', 'Share of calls') +
+      '" max="' +
+      total +
+      '" value="' +
+      count +
+      '"></progress></span>'
+    )
+  }
+  function comparison() {
+    const x = data.summary
+    return (
+      totals(x) +
+      '<h3>' +
+      t('모델별 호출 비중', 'Share of calls by model') +
+      '</h3>' +
+      data.models
+        .map((m) =>
+          details(bars(m, x.calls, m.calls), '<div class="ig-list">' + stats(m) + '</div>', 'ig-model')
+        )
+        .join('') +
+      hint(
+        t(
+          '막대는 호출 비중입니다. 모델을 펼치면 검사 결과와 효율을 볼 수 있습니다.',
+          'Bars show call share. Expand a model for outcomes and efficiency.'
+        )
+      ) +
+      details(
+        t('집계 기준', 'How metrics work'),
+        hint(
+          t(
+            '성공은 선택한 로컬 검사로 확인합니다. 첫 통과율은 처음 검사를 실행한 단계 기준입니다. 완료 보고만 있거나 환경 문제로 검사하지 못한 단계는 제외합니다.',
+            'Pass rates cover selected local checks. First-pass rates use tested first attempts. Self-reports and setup failures do not count.'
+          )
+        ) +
+          hint(
+            t(
+              '통과당 토큰은 실패와 재시도를 포함한 구현 토큰을 통과 횟수로 나눕니다. 검사 결과나 토큰이 빠지면 표시하지 않습니다. 평가는 사용자가 직접 남긴 항목만 집계합니다.',
+              'Tokens per pass include failed attempts and retries. Missing checks or totals leave this value blank. Ratings come only from user feedback.'
+            )
+          ) +
+          hint(
+            t(
+              '비용은 공급자가 금액을 제공한 호출만 더한 추정치입니다. 구독 한도 변화는 비용과 별개입니다.',
+              'Estimates cover only calls with provider pricing. Quota changes are shown separately.'
+            )
+          ) +
+          hint(
+            t(
+              '공급자가 보고한 모델을 우선 표시합니다. 여러 모델을 사용했거나 배정과 다른 결과는 자동 선택에 반영하지 않습니다.',
+              'Provider-reported models take priority. Multi-model or mismatched results stay out of adaptive routing.'
+            )
+          )
+      )
+    )
+  }
+  function call(a) {
+    const u = a.usage || {}
+    const parts = [
+      display(a.stage),
+      a.step ? t(a.step + '단계', 'Step ' + a.step) : '',
+      a.attempt > 1 ? t(a.attempt + '차', 'Attempt ' + a.attempt) : '',
+      display(a.outcome)
+    ]
+    const info = [
+      a.agent,
+      a.effort,
+      a.account ? '#' + a.account : '',
+      display(a.kind),
+      t('난이도 ', 'Depth ') + a.depth
+    ]
+    let usage = ''
+    for (const [key, name] of [
+      ['input', t('입력', 'Input')],
+      ['output', t('출력', 'Output')],
+      ['read', t('캐시 읽기', 'Cache read')],
+      ['write', t('캐시 쓰기', 'Cache write')],
+      ['reasoning', t('추론', 'Reasoning')]
+    ]) {
+      if (u[key] != null) usage += line(name, num(u[key]))
+    }
+    if (u.usd) usage += line(t('공급자 추정 비용', 'Provider estimate'), usd(u.usd))
+    if (u.mixed || (u.model && u.model !== a.model))
+      usage += line(t('배정한 모델', 'Routed model'), a.model || a.agent)
+    if (u.mixed)
+      usage += hint(t('공급자가 여러 모델을 보고했습니다.', 'The provider reported multiple models.'))
+    if (a.checkMs != null) usage += line(t('검사 시간 포함', 'Includes checks'), time(a.checkMs))
+    if (a.observed != null)
+      usage += line(t('관측한 한도 감소', 'Observed quota change'), num(a.observed) + '%p')
+    const rated = a.stage === 'ask'
+    const feedback =
+      a.outcome === 'answered'
+        ? '<div class="ig-vote" data-id="' +
+          esc(a.id) +
+          '">' +
+          btn(
+            'vote',
+            rated ? t('정확해요', 'Accurate') : t('도움 돼요', 'Helpful'),
+            1,
+            a.feedback === 1
+          ) +
+          btn(
+            'vote',
+            rated ? t('틀렸어요', 'Incorrect') : t('아쉬워요', 'Not helpful'),
+            -1,
+            a.feedback === -1
+          ) +
+          '</div>'
+        : ''
+    return (
+      '<div class="ig-call"><div class="ig-call-top">' +
+      esc(parts.filter(Boolean).join(' · ')) +
+      '</div>' +
+      line(model(a), time(a.ms)) +
+      '<small>' +
+      esc(info.filter(Boolean).join(' · ')) +
+      '</small>' +
+      line(
+        u.source === 'session' ? t('세션 토큰', 'Session tokens') : t('토큰', 'Tokens'),
+        u.total ? num(u.total) : t('미확인', 'Unknown')
+      ) +
+      (usage
+        ? details(
+            t('측정 내역', 'Measurement details'),
+            usage +
+              (u.read || u.reasoning
+                ? hint(
+                    t(
+                      '캐시·추론 토큰은 입력 또는 출력과 겹칠 수 있습니다.',
+                      'Cache or reasoning counts may overlap with input or output.'
+                    )
+                  )
+                : '')
+          )
+        : '') +
+      (a.adopted ? hint(t('구현에 사용한 계획', 'Plan used for implementation')) : '') +
+      (a.reused
+        ? hint(t('추가 호출 없이 재사용한 횟수 ', 'Reused without an extra call ') + a.reused)
+        : '') +
+      feedback +
+      '</div>'
+    )
+  }
+  function paging(total, size) {
+    return total <= size
+      ? ''
+      : '<div class="ig-paging">' +
+          (offset ? btn('page', t('이전', 'Previous'), Math.max(0, offset - size)) : '<span></span>') +
+          '<small>' +
+          esc(offset + 1 + '–' + Math.min(total, offset + size) + ' / ' + total) +
+          '</small>' +
+          (offset + size < total ? btn('page', t('다음', 'Next'), offset + size) : '<span></span>') +
+          '</div>'
+  }
+  function history() {
+    return (
+      hint(
+        t(
+          '원문은 저장하지 않습니다. 주제와 번호로 찾거나 직접 이름을 붙이세요.',
+          'Requests use a topic and ID. Add a local name to find one later.'
+        )
+      ) +
+      data.goals
+        .map((g) => {
+          const title = g.alias || g.topic.split('+').map(display).join(' · ')
+          const info = [
+            stamp(g.at),
+            '#' + g.id.slice(0, 6),
+            t(g.calls + '회', g.calls + ' calls'),
+            tokens(g)
+          ]
+          return (
+            '<details class="ig-goal" data-goal="' +
+            esc(g.id) +
+            '"' +
+            (find === g.id ? ' open' : '') +
+            '><summary><span><strong>' +
+            esc(title) +
+            '</strong><small>' +
+            esc(info.join(' · ')) +
+            '</small></span></summary>' +
+            '<div class="ig-alias" data-id="' +
+            esc(g.items[0].id) +
+            '"><input aria-label="' +
+            t('기록 이름', 'Local name') +
+            '" placeholder="' +
+            t('기록 이름 (선택)', 'Optional local name') +
+            '" maxlength="60" value="' +
+            esc(g.alias || '') +
+            '">' +
+            btn('alias', t('저장', 'Save')) +
+            '</div>' +
+            (g.calls > 1
+              ? hint(covered(g.known, g.calls) + ' · ' + t('누적 ', 'Total ') + time(g.duration))
+              : '') +
+            g.items.map(call).join('') +
+            '</details>'
+          )
+        })
+        .join('') +
+      paging(data.totalGoals, 10)
+    )
+  }
+  function analysis() {
+    const picks = data.picks
+      .map(({ winner: w, next: n, type }) => {
+        const name = (x) => [model(x), x.effort].filter(Boolean).join(' · ')
+        const heading =
+          type === 'tokens'
+            ? t('비슷한 성과에서 적은 토큰', 'Fewer tokens at similar quality')
+            : type === 'verified'
+              ? t('첫 검사 통과율', 'First-pass rate')
+              : t('긍정 평가율', 'Positive ratings')
+        const measure = (x) =>
+          type === 'tokens'
+            ? num(x.role === 'execute' ? x.perPass : x.perPositive) + t(' 토큰', ' tokens')
+            : type === 'verified'
+              ? fraction(x.firstPass, x.firstTests)
+              : fraction(x.positive, x.rated)
+        return (
+          '<div class="ig-pick"><strong>' +
+          esc(heading) +
+          '</strong><small>' +
+          esc([display(w.role), display(w.kind), t('난이도 ', 'Depth ') + w.depth].join(' · ')) +
+          '</small>' +
+          line(name(w), measure(w)) +
+          line(name(n), measure(n)) +
+          '</div>'
+        )
+      })
+      .join('')
+    return (
+      '<h3>' +
+      t('비슷한 작업에서의 성과', 'Similar work') +
+      '</h3>' +
+      (picks ||
+        hint(
+          t(
+            '아직 뚜렷한 차이를 확인하기 어렵습니다. 같은 프로젝트·단계·종류·난이도에서 모델별 검사 또는 평가가 5건 이상이면 비교합니다.',
+            'No clear difference yet. Each model needs 5 checks or ratings for the same project, role, task and difficulty.'
+          )
+        )) +
+      hint(
+        t(
+          '자동 선택은 최근 90일의 유사 작업을 참고합니다. 고정한 모델과 계정 제한, 예비 사용량이 우선입니다.',
+          'Automatic routing considers similar work over 90 days. Pins, account rules and reserves take priority.'
+        )
+      ) +
+      '<div class="ig-report"><strong>' +
+      t('AI 분석', 'AI analysis') +
+      '</strong>' +
+      hint(
+        t(
+          '선택한 범위의 Governor 집계만 계획 도우미에 보냅니다. 원문·코드·다른 세션은 제외합니다. 사용량이 차감될 수 있어요.',
+          'Send Governor aggregates for these filters to the planner. No prompts, code or other sessions. May use quota.'
+        )
+      ) +
+      (report
+        ? '<div class="pre">' +
+          esc(report.answer) +
+          '</div><small>' +
+          esc(report.route + (report.cached ? t(' · 재사용', ' · Reused') : '')) +
+          '</small>'
+        : '') +
+      btn(
+        'analyze',
+        wait
+          ? t('분석 중…', 'Analyzing…')
+          : report
+            ? t('분석 새로고침', 'Refresh analysis')
+            : t('AI로 분석하기', 'Analyze with AI'),
+        '',
+        null,
+        'ig-ai'
+      ) +
+      '</div>'
+    )
+  }
+  function sessions() {
+    return (
+      '<div class="ig-metrics">' +
+      metric(
+        t('로컬 세션', 'Local sessions'),
+        num(data.total),
+        t('최근 활동 기준', 'By last activity')
+      ) +
+      metric(t('세션 누적 토큰', 'Session totals'), num(data.tokens), covered(data.known, data.total)) +
+      '</div>' +
+      hint(
+        t(
+          '이 기간에 활동한 세션의 전체 누적량입니다. Governor와 겹칠 수 있어 따로 표시하며, 성과 평가·라우팅에는 사용하지 않습니다.',
+          'Lifetime totals for sessions active in this period. Includes possible Governor overlap. This view stays separate from ratings and routing.'
+        )
+      ) +
+      (data.truncated
+        ? hint(
+            t(
+              'Orca가 반환한 최근 세션 중 일부만 확인됩니다. 최대 200개입니다.',
+              'Orca returned a partial history of up to 200 recent sessions.'
+            )
+          )
+        : '') +
+      (data.total
+        ? '<h3>' +
+          t('제공자별 세션', 'Sessions by provider') +
+          '</h3>' +
+          data.providers
+            .map((x) => line(x.agent, num(x.sessions) + t('개 · ', ' sessions · ') + tokens(x)))
+            .join('') +
+          '<h3>' +
+          t('최근 활동', 'Recent activity') +
+          '</h3>' +
+          data.sessions
+            .map(
+              (x) =>
+                '<div class="ig-session">' +
+                line(x.agent + (x.governor ? ' · Governor' : ''), tokens(x)) +
+                '<small>' +
+                esc(
+                  [
+                    stamp(x.at),
+                    x.running ? t('실행 중', 'Running') : '',
+                    x.messages == null ? '' : t('메시지 ' + x.messages + '개', x.messages + ' messages')
+                  ]
+                    .filter(Boolean)
+                    .join(' · ')
+                ) +
+                '</small></div>'
+            )
+            .join('') +
+          paging(data.total, 12)
+        : hint(t('이 기간에 확인된 세션이 없습니다.', 'No sessions found in this period.'))) +
+      hint(
+        t(
+          'Orca에서 제공한 로컬 세션만 표시합니다. 제목은 보관하지 않으며 모델과 추론 수준은 이 목록에 제공되지 않습니다.',
+          'Only local sessions listed by Orca appear. Titles are not retained. The list omits model and effort details.'
+        )
+      )
+    )
+  }
+  function paint(message = '') {
+    const body = message
+      ? hint(message)
+      : !data
+        ? hint(t('기록 확인 중…', 'Loading records…'))
+        : scope === 'workspace'
+          ? sessions()
+          : (data.warning
+              ? hint(
+                  t(
+                    '저장 오류로 일부 기록이 누락되었을 수 있어요.',
+                    'A storage error may have left gaps.'
+                  )
+                )
+              : '') +
+            (data.historyError
+              ? hint(
+                  t(
+                    '구현 토큰을 새로 확인하지 못했습니다.',
+                    'Implementation totals could not be refreshed.'
+                  )
+                )
+              : '') +
+            (!data.summary.calls
+              ? hint(
+                  role || kind
+                    ? t('필터에 맞는 기록이 없습니다.', 'No matching records.')
+                    : t(
+                        '이 기간에 기록한 모델 호출이 없습니다. 질문이나 계획을 보내면 여기에 표시됩니다.',
+                        'No calls recorded in this period. Send a question or plan to see the results here.'
+                      )
+                )
+              : view === 'models'
+                ? comparison()
+                : view === 'analysis'
+                  ? analysis()
+                  : history()) +
+            (data.trimmed
+              ? hint(
+                  t(
+                    '저장 한도에 따라 최근 요청만 표시합니다.',
+                    'Only recent requests fit the storage limit.'
+                  )
+                )
+              : '')
+    content.innerHTML =
+      header() + '<div class="ig-body">' + body + '</div><div class="ig-error" role="alert"></div>'
+    controls()
+  }
+  function controls() {
+    content.querySelectorAll('button,select,input').forEach((el) => {
+      const action = el.dataset.ig
+      el.disabled =
+        saving ||
+        wait ||
+        !workspace ||
+        (['analyze', 'vote', 'alias'].includes(action) && locked()) ||
+        (action === 'analyze' && role === 'insight')
+    })
+  }
+  function reset() {
+    ++serial
+    scope = 'governor'
+    days = 30
+    view = 'models'
+    offset = 0
+    kind = role = find = ''
+    wait = filters = saving = false
+    content.removeAttribute('aria-busy')
+    data = report = null
+    content.replaceChildren()
+    root.open = false
+  }
+  function bind(w, lang) {
+    title.textContent = t('모델 성과 및 분석', 'Model performance')
+    root.hidden = !w
+    if (w !== workspace) {
+      reset()
+      workspace = w
+    }
+    if (lang !== language) {
+      language = lang
+      report = null
+      if (root.open) paint()
+    }
+    controls()
+  }
+  async function refresh() {
+    if (!root.open || !workspace) return
+    const id = ++serial
+    if (!data) paint()
+    content.setAttribute('aria-busy', 'true')
+    try {
+      const next = await request('insights', { scope, days, kind, role, offset, find })
+      if (id !== serial || !root.open) return
+      data = next
+      offset = next.offset
+      paint()
+      if (find && view === 'history') {
+        const selected = [...content.querySelectorAll('[data-goal]')].find(
+          (el) => el.dataset.goal === find
+        )
+        selected?.scrollIntoView?.({ block: 'nearest' })
+      }
+    } catch (e) {
+      if (id === serial) {
+        data = null
+        paint(errorText(e.message))
+      }
+    } finally {
+      if (id === serial) content.removeAttribute('aria-busy')
+    }
+  }
+  function jump(id) {
+    if (!workspace || wait || saving) return
+    view = 'history'
+    scope = 'governor'
+    role = kind = ''
+    days = offset = 0
+    filters = false
+    data = report = null
+    find = id
+    if (!root.open) root.open = true
+    else void refresh()
+    root.scrollIntoView?.({ block: 'start', behavior: 'smooth' })
+  }
+  root.addEventListener('toggle', () => {
+    if (root.open) void refresh()
+    else {
+      ++serial
+      scope = 'governor'
+      data = null
+      find = ''
+      offset = 0
+      content.replaceChildren()
+    }
+  })
+  content.addEventListener(
+    'toggle',
+    (e) => {
+      if (e.target.classList.contains('ig-filters')) filters = e.target.open
+    },
+    true
+  )
+  content.addEventListener('change', (e) => {
+    const field = e.target.dataset.igField
+    if (!field) return
+    if (field === 'scope') scope = e.target.value
+    if (field === 'days') days = Number(e.target.value)
+    if (field === 'kind') kind = e.target.value
+    if (field === 'role') role = e.target.value
+    find = ''
+    offset = 0
+    data = report = null
+    void refresh()
+  })
+  content.addEventListener('click', async (e) => {
+    const el = e.target.closest('button[data-ig]')
+    if (!el || el.disabled) return
+    const { ig: action, value } = el.dataset
+    const w = workspace
+    if (action === 'tab') {
+      view = value
+      find = ''
+      paint()
+      return
+    }
+    if (action === 'page') {
+      offset = Number(value)
+      find = ''
+    }
+    if (action === 'refresh') {
+      report = null
+      find = ''
+    }
+    try {
+      if (action === 'alias' || action === 'vote') {
+        const row = el.closest('[data-id]')
+        const payload =
+          action === 'alias'
+            ? { alias: row.querySelector('input').value }
+            : { vote: el.getAttribute('aria-pressed') === 'true' ? 0 : Number(value) }
+        saving = true
+        controls()
+        await request('annotate', { id: row.dataset.id, ...payload })
+        if (w !== workspace) return
+        find = el.closest('[data-goal]').dataset.goal
+        if (action === 'vote') report = null
+      }
+      if (action === 'analyze') {
+        if (wait || locked()) return
+        wait = true
+        report = null
+        paint()
+        const next = await analyze({ days, kind, role })
+        if (w !== workspace) return
+        report = next || null
+      }
+      if (w === workspace) {
+        saving = wait = false
+        await refresh()
+      }
+    } catch (e) {
+      if (w === workspace) {
+        if (action === 'analyze' && root.open) {
+          wait = false
+          paint()
+        }
+        const box = content.querySelector('.ig-error')
+        if (box) box.textContent = errorText(e.message)
+      }
+    } finally {
+      if (w === workspace) {
+        saving = wait = false
+        controls()
+      }
+    }
+  })
+  return {
+    bind,
+    controls,
+    refresh,
+    reset,
+    jump,
+    invalidate() {
+      report = null
+      find = ''
+      if (root.open) void refresh()
+    }
+  }
+}
