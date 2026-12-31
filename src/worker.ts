@@ -21,6 +21,7 @@ import { draft, prepare } from './planning.ts'
 import { reviewFor, reviewTrace } from './review.ts'
 import { plannerRoute, planningPolicy, canPlan } from './router.ts'
 import { askOrca } from './orca-planner.ts'
+import { plannerFiles } from './planner-runtime.ts'
 import type { Plan } from './types.ts'
 
 const fingerprint = (s: Source) =>
@@ -43,9 +44,12 @@ const editing = new Set<string>()
 const projectOf = (s: Source) => s.project || fingerprint(s)
 let timer: ReturnType<typeof setTimeout> | undefined
 let alive = false
+let stopPlanning: AbortController | undefined
 
 export default function activate(orca: OrcaWorkerApi) {
   alive = true
+  const lifetime = new AbortController()
+  stopPlanning = lifetime
   const load = async (s: Source): Promise<Book> => {
     const data = await orca.storage.get(recordKey(s))
     return data && Array.isArray(object(data).history) && Array.isArray(object(data).stats)
@@ -358,7 +362,8 @@ export default function activate(orca: OrcaWorkerApi) {
       editing.delete(key)
     }
   })
-  on('draft', async (x, signal) => {
+  on('draft', async (x, requestSignal) => {
+    const signal = AbortSignal.any([requestSignal, lifetime.signal])
     const s = await focused(str(x.workspace))
     if (!str(x.workspace)) throw new Error('FOCUS_CHANGED')
     const mode = str(x.mode) as Mode
@@ -373,21 +378,31 @@ export default function activate(orca: OrcaWorkerApi) {
     )
       throw new Error('SECRET')
     const policy = preferences(x.policy)
+    const needsWriter = mode === 'plan' || mode === 'auto'
     return guard(s, async () => {
       const b = await load(s)
       if (b.run && active(b.run.phase)) throw new Error('ALREADY_ACTIVE')
       const [context, providers, config] = await Promise.all([
         port.context(s, goal, mode === 'ask'),
-        getProviders(s, policy.planner !== 'local'),
+        !needsWriter && policy.planner === 'local' ? [] : getProviders(s, policy.planner !== 'local'),
         groups(s)
       ])
       if ((x.groupRevision || '') !== config.revision) throw Error('GROUP_CHANGED')
       policy.groupRevision = config.revision
       const group = selection(config)
       if (group) policy.pool = group
-      if (mode === 'plan' || mode === 'auto') await checkConsent(s, policy.autoCheck)
+      if (needsWriter) await checkConsent(s, policy.autoCheck)
       const key = fingerprint(s)
-      const planner = plannerRoute({ goal, mode, lang, policy, providers, stats: b.stats })
+      const files = await plannerFiles(s, providers, policy.planner, policy.blocked)
+      const planningProviders = providers.filter((p) => files.has(p.id))
+      const planner = plannerRoute({
+        goal,
+        mode,
+        lang,
+        policy,
+        providers: planningProviders,
+        stats: b.stats
+      })
       const saved = object(await orca.storage.get('prefs.' + fingerprint(s)))
       const reading =
         mode === 'ask'
@@ -413,6 +428,7 @@ export default function activate(orca: OrcaWorkerApi) {
         source: s,
         context: reading?.context || context,
         review: reading?.review,
+        planningProviders,
         providers,
         stats: b.stats
       }
@@ -462,7 +478,7 @@ export default function activate(orca: OrcaWorkerApi) {
             })
             attempted = true
             // Hold quota for other workspaces while Orca processes this request.
-            // The global login lease is needed only until the send receipt.
+            // The login lease covers verification and spawning the bound process.
             claims.set(key, {
               project: projectOf(s),
               files: [],
@@ -473,7 +489,8 @@ export default function activate(orca: OrcaWorkerApi) {
             try {
               return await askOrca(
                 {
-                  call: (args, ms, abort) => cli(s.path, args, ms, abort),
+                  file: files.get(route.agent) || '',
+                  account: () => accountCall(s, ['list', '--agent', route.agent]),
                   permit: (send) =>
                     gate.withRoute(
                       {
@@ -501,8 +518,6 @@ export default function activate(orca: OrcaWorkerApi) {
                 source,
                 route,
                 prompt,
-                mode,
-                lang,
                 signal
               )
             } finally {
@@ -511,9 +526,11 @@ export default function activate(orca: OrcaWorkerApi) {
             }
           })
       if (signal.aborted) throw new Error('ABORTED')
-      if (attempted) {
+      // Only an actionable plan needs fresh writer routes before we return.
+      // Ask and Enhance can display the reply while usage refreshes in the panel.
+      if (attempted && needsWriter) {
         const latest = await getProviders(s, true)
-        if (mode === 'auto' || mode === 'plan') p = prepare({ ...params, providers: latest }, p.plan)
+        p = prepare({ ...params, providers: latest }, p.plan)
       }
       if (!matching && mode !== 'ask' && !p.plan.note && p.plan.plannerRoute) {
         advice.set(key, { key: cacheKey, until: Date.now() + 5 * 60000, plan: p.plan })
@@ -522,11 +539,10 @@ export default function activate(orca: OrcaWorkerApi) {
       if (signal.aborted) throw new Error('ABORTED')
       checkPolicy(policy, await groups(s))
       await focused(fingerprint(s))
-      const live = attempted ? cache.get(key)?.data : undefined
-      if (mode === 'ask' && reading) {
-        return { preview: p, trace: reviewTrace(reading.review), providers: live }
+      if (!needsWriter) {
+        return { preview: p, trace: reading && reviewTrace(reading.review), refreshUsage: attempted }
       }
-      if (mode === 'enhance') return { preview: p, providers: live }
+      const live = attempted ? cache.get(key)?.data : undefined
       await port.verifyPolicy?.(s, p)
       b.preview = p
       await report(s, b)
@@ -604,6 +620,8 @@ export default function activate(orca: OrcaWorkerApi) {
 }
 export function deactivate() {
   alive = false
+  stopPlanning?.abort()
+  stopPlanning = undefined
   if (timer) clearTimeout(timer)
   timer = undefined
   cancelled.clear()

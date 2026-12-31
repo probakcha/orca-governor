@@ -202,10 +202,10 @@ function renderBase() {
         )
   $('enhance').querySelector('span').textContent = t('프롬프트 향상', 'Enhance')
   $('undo').textContent = t('원문 복원', 'Undo')
-  $('cancel').textContent = t('대기 취소', 'Stop waiting')
+  $('cancel').textContent = t('취소', 'Cancel')
   $('cancel').title = t(
-    '이미 전송된 요청은 Orca 채팅에서 중지하세요.',
-    'Stop a submitted request in its Orca chat.'
+    '백그라운드 요청을 중지합니다. 이미 처리된 사용량은 차감될 수 있습니다.',
+    'Stop the background request. Usage already incurred may still count.'
   )
   $('modes').setAttribute('aria-label', t('실행 모드', 'Mode'))
   $('modes').innerHTML = ['ask', 'plan', 'auto']
@@ -225,17 +225,20 @@ function renderBase() {
           ' · ' +
           (policy.askCode
             ? t(
-                '관련 코드와 문서 일부를 새 채팅에 담아 읽기 전용 검토를 요청합니다.',
-                'Requests a read-only review with relevant excerpts in a new chat.'
+                '관련 코드와 문서 일부를 백그라운드에서 읽기 전용으로 검토합니다.',
+                'Reviews relevant excerpts in the background with read-only instructions.'
               )
             : t(
-                '파일 내용은 제외하고 새 채팅에 질문합니다.',
-                'Asks in a new chat without file contents.'
+                '파일 내용은 제외하고 백그라운드에서 질문합니다.',
+                'Asks in the background without file contents.'
               ))
       : assistant +
         ' · ' +
         (mode === 'plan'
-          ? t('먼저 계획을 확인하고 실행 여부를 정하세요.', 'Review the plan before running.')
+          ? t(
+              '백그라운드에서 계획을 세웁니다. 확인 후 실행하세요.',
+              'Plans in the background. Review before running.'
+            )
           : t('계획부터 실행과 검증까지 맡기세요.', 'Plan, run and verify the work.'))
   const w = snapshot?.workspace
   $('workspace').innerHTML =
@@ -247,20 +250,20 @@ function renderBase() {
       '</p>' +
       '<p>' +
       t(
-        '자동 선택은 요청 난이도, 지원 모델, 남은 사용량을 고려합니다. 질문과 계획은 도구 사용과 수정을 금지하도록 요청하지만 Orca의 일반 채팅 권한이 적용됩니다.',
-        'Auto considers difficulty, supported models and quota. Ask and planning request no tools or edits. Standard Orca chat permissions still apply.'
+        '질문, 프롬프트 향상, 계획은 새 Orca 채팅 없이 처리합니다. 실제 구현을 시작하면 Orca에 작업 대화가 열립니다.',
+        'Ask, Enhance and planning run in the background without opening an Orca chat. Implementation opens its own work chat.'
       ) +
       '</p>' +
       '<p>' +
       t(
-        '목표, 프로젝트 정보와 파일 이름이 새 Orca 채팅에 남고 로컬 명령 인수에 표시될 수 있어요. 질문할 때는 설정에서 허용한 코드 발췌도 포함됩니다. 비밀값은 제외하세요.',
-        'The goal, project details, file names and any enabled Ask excerpts can appear in local process arguments and remain in the new Orca chat. Omit secrets.'
+        'Orca 계정과 연결된 도구에 목표, 프로젝트 정보와 파일 이름을 보냅니다. 질문할 때는 설정에서 허용한 코드 발췌도 포함됩니다. 비밀값은 제외하세요.',
+        'The tool linked to your Orca account receives your goal, project details, file names and enabled Ask excerpts. Omit secrets.'
       ) +
       '</p>' +
       '<p class="muted note">' +
       t(
-        '계획과 실행에 사용량이 차감될 수 있어요. 설정에서 기록을 지워도 Orca 대화는 유지됩니다.',
-        'Planning and execution can consume quota. Clearing Governor history leaves Orca chats intact.'
+        '계획과 실행에 사용량이 차감될 수 있어요. 공급자와 도구의 자체 기록은 별도로 남을 수 있습니다.',
+        'Planning and execution can consume quota. Providers and their tools may keep separate records.'
       ) +
       '</p>'
   )
@@ -887,7 +890,7 @@ $('groups').onchange = (e) => {
   }
   renderGroups()
 }
-function drawRoute(r) {
+function drawRoute(r, background = false) {
   if (!r) return msg(t('경로 없음', 'No route'), true)
   const a = r.account,
     e = a?.estimate
@@ -904,7 +907,12 @@ function drawRoute(r) {
         .filter(Boolean)
         .join(' · ')
     : ''
-  const detail = [r.reason, a?.change ? t('선택 계정으로 전환', 'Account switch') : '', forecast]
+  const detail = [
+    background ? t('백그라운드', 'Background') : '',
+    r.reason,
+    a?.change ? t('선택 계정으로 전환', 'Account switch') : '',
+    forecast
+  ]
     .filter(Boolean)
     .join(' · ')
   return (
@@ -922,7 +930,7 @@ function plannerDetails(p) {
   const r = p.plan.plannerRoute
   if (!r) return ''
   const title = [t('계획 도우미', 'Planner'), r.name, r.model, r.effort].filter(Boolean).join(' · ')
-  return fold(title, drawRoute(r))
+  return fold(title, drawRoute(r, p.plan.background))
 }
 function tasks(p, done = 0) {
   return p.tasks
@@ -1088,7 +1096,7 @@ function reviewDetails(p, trace) {
     helpers && !checked ? t('파일 본문이 포함되지 않았습니다.', 'No file contents included.') : ''
   return fold(
     caption + (helpers ? ' · ' + helpers : ''),
-    (p.plan.plannerRoute ? drawRoute(p.plan.plannerRoute) : '') +
+    (p.plan.plannerRoute ? drawRoute(p.plan.plannerRoute, p.plan.background) : '') +
       '<p class="muted note">' +
       esc(metadata) +
       '</p>' +
@@ -1210,6 +1218,15 @@ function effectiveGoal() {
   if (text === transient.expanded) return undo
   return text.startsWith(undo) ? text : undo + '\n' + t('수정한 요구사항', 'Edited brief') + '\n' + text
 }
+async function updatePlannerUsage() {
+  const current = snapshot
+  const previous = current.providers
+  const next = await request('catalog', { fresh: true })
+  if (current !== snapshot || previous !== current.providers || busy || !next?.length) return
+  current.providers = next
+  renderInventory()
+  if ($('settings').hidden) renderSettings()
+}
 async function compose(type) {
   const goal = effectiveGoal()
   if (goal.length < 2 || goal.length > 6000) throw new Error('INVALID_GOAL')
@@ -1225,13 +1242,15 @@ async function compose(type) {
   const {
     preview: p,
     trace,
-    providers
+    providers,
+    refreshUsage
   } = await request(
     'draft',
     { mode: type, lang, goal, policy, groupRevision: snapshot.groups?.revision || '' },
     controller.signal
   )
   if (id !== epoch || controller.signal.aborted) return
+  if (refreshUsage) void updatePlannerUsage().catch(() => {})
   if (providers) {
     snapshot.providers = providers
     renderInventory()

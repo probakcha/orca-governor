@@ -1,140 +1,215 @@
-import { launchArgs, receipt } from './local.ts'
-import { list, object, say, str } from './types.ts'
-import type { Lang, Mode, Route, Source } from './types.ts'
+import { mkdtemp, realpath, rm } from 'node:fs/promises'
+import { tmpdir } from 'node:os'
+import { join } from 'node:path'
+import { inFolder, runFile } from './local.ts'
+import type { ProcessResult } from './local.ts'
+import { selectedLogin, verifyLogin } from './planner-runtime.ts'
+import { list, object, safeModel } from './types.ts'
+import type { Route, Source } from './types.ts'
 
 export type PlannerPort = {
-  call: (args: string[], timeout: number, signal?: AbortSignal) => Promise<unknown>
-  permit: (openAndSend: () => Promise<void>) => Promise<void>
+  file: string
+  permit: (start: () => Promise<void>) => Promise<void>
+  account: () => Promise<unknown>
   beforeSend: () => Promise<void>
+  run?: typeof runFile
 }
 
-const sameSession = (candidate: unknown, session: string) =>
-  candidate === session || 'orca_session_id:' + candidate === session
-
-// Only a successful, isolated turn in the chat we just opened can supply a plan.
-// A later human message, a tool run, a shortened reply or a superseded turn
-// invalidates the result. Never poll another tab for a plausible answer.
-export function plannerAnswer(data: unknown, session: string, agent: string, prompt: string) {
-  const read = object(data)
-  const entries = list(read.entries).map(object)
-  const users = entries.filter((v) => v.role === 'user')
-  const last = entries.at(-1)
+export function backgroundRequest(route: Route, prompt: string) {
   if (
-    !sameSession(read.orcaSessionId, session) ||
-    read.kind !== 'chat' ||
-    read.agent !== agent ||
-    read.state !== 'done' ||
-    read.limited ||
-    entries.some((v) => v.kind !== 'message' || v.shortened || list(v.tools).length) ||
-    users.length !== 1 ||
-    users[0].text !== prompt ||
-    last?.role !== 'assistant' ||
-    typeof last.text !== 'string' ||
-    last.text.length > 16000 ||
-    !last.text.trim()
+    !route.account ||
+    !safeModel(route.model) ||
+    (route.effort && !/^(minimal|low|medium|high|xhigh|max)$/.test(route.effort))
   )
-    throw Error('UNCONFIRMED_ANSWER')
-  return last.text.trim()
+    throw Error('ACCOUNT_UNAVAILABLE')
+  if (!prompt.trim() || prompt.includes('\0') || prompt.length > 48000) throw Error('BRIEF_TOO_LARGE')
+  const model = ['--model', route.model]
+  const effort = route.effort ? ['--effort', route.effort] : []
+  switch (route.agent) {
+    case 'codex':
+      return {
+        args: [
+          'exec',
+          '--ephemeral',
+          '--ignore-user-config',
+          '--skip-git-repo-check',
+          '--sandbox',
+          'read-only',
+          '--web-search',
+          'disabled',
+          '--no-read-memories',
+          '--no-subagents',
+          '--json',
+          ...model,
+          ...effort,
+          '-'
+        ],
+        input: prompt
+      }
+    case 'claude':
+      return {
+        args: [
+          '--print',
+          '--restricted',
+          '--no-session-persistence',
+          '--tools',
+          '',
+          '--strict-mcp-config',
+          '--disable-slash-commands',
+          '--setting-sources',
+          '',
+          '--max-turns',
+          '1',
+          '--output-format',
+          'json',
+          ...model,
+          ...effort
+        ],
+        input: prompt
+      }
+    case 'antigravity': {
+      const settings = {
+        toolPermission: 'strict',
+        allowNonWorkspaceAccess: false,
+        disableSlashCommands: true,
+        permissions: {
+          allow: [],
+          ask: [],
+          deny: [
+            'command',
+            'read_file',
+            'write_file',
+            'read_url',
+            'execute_url',
+            'unsandboxed',
+            'mcp'
+          ].map((v) => v + '(*)')
+        }
+      }
+      return {
+        args: [
+          '--mode',
+          'plan',
+          '--sandbox',
+          '--no-server',
+          '--disable-slash-commands',
+          '--settings',
+          JSON.stringify(settings),
+          '--print-timeout',
+          '75s',
+          '--input-format',
+          'stream-json',
+          '--output-format',
+          'stream-json',
+          ...model,
+          ...effort
+        ],
+        input:
+          JSON.stringify({
+            event: 'user',
+            message: { role: 'user', content: [{ type: 'text', text: prompt }] }
+          }) + '\n'
+      }
+    }
+    default:
+      throw Error('ACCOUNT_UNAVAILABLE')
+  }
 }
 
+export function plannerAnswer(agent: string, r: ProcessResult) {
+  if (r.code || r.cut) throw Error('UNCONFIRMED_ANSWER')
+  const valid = (v: unknown) => {
+    if (typeof v !== 'string' || !v.trim() || v.length > 16000) throw Error('UNCONFIRMED_ANSWER')
+    return v.trim()
+  }
+  if (agent === 'claude') {
+    const row = object(JSON.parse(r.stdout))
+    if (
+      row.type === 'result' &&
+      row.subtype === 'success' &&
+      row.is_error === false &&
+      row.num_turns === 1 &&
+      !list(row.permission_denials).length
+    )
+      return valid(row.result)
+  } else {
+    const events = r.stdout
+      .trim()
+      .split(/\r?\n/)
+      .filter((line) => line.trim())
+      .map((line) => object(JSON.parse(line)))
+    if (agent === 'codex') {
+      const items = events.filter((x) => x.type === 'item.completed').map((x) => object(x.item))
+      const messages = items.filter((x) => x.type === 'agent_message')
+      if (
+        events.at(-1)?.type === 'turn.completed' &&
+        events.filter((x) => x.type === 'turn.completed').length === 1 &&
+        !events.some((x) => x.type === 'turn.failed' || x.type === 'error' || x.error) &&
+        !events.some(
+          (x) => x.item && !['reasoning', 'agent_message'].includes(String(object(x.item).type))
+        ) &&
+        messages.length
+      )
+        return valid(messages.at(-1)?.text)
+    } else if (agent === 'antigravity') {
+      const results = events.filter((x) => x.event === 'result')
+      const result = object(results[0]?.result)
+      if (
+        results.length === 1 &&
+        result.status === 'SUCCESS' &&
+        !result.error &&
+        !events.some((x) =>
+          ['error', 'tool_call', 'tool_use', 'tool_result', 'permission_request'].includes(
+            String(x.event)
+          )
+        )
+      )
+        return valid(result.response)
+    }
+  }
+  throw Error('UNCONFIRMED_ANSWER')
+}
+
+// No agent launch, chat, terminal, history lookup or session resume. Every
+// request has an isolated cwd and pipe, and can reach the provider only once.
 export async function askOrca(
   port: PlannerPort,
   s: Source,
   route: Route,
   prompt: string,
-  mode: Mode,
-  lang: Lang,
   signal?: AbortSignal
 ) {
-  if (!route.account || !route.model) throw Error('ACCOUNT_UNAVAILABLE')
-  // Include Windows argument quoting overhead. A partial brief is never sent.
-  if (
-    !prompt.trim() ||
-    prompt.includes('\0') ||
-    prompt.length + (prompt.match(/["\\]/g)?.length || 0) > 30000
-  )
-    throw Error('BRIEF_TOO_LARGE')
+  if (!port.file) throw Error('NO_RUNTIME')
+  const request = backgroundRequest(route, prompt)
+  const run = port.run ?? runFile
   const deadline = Date.now() + 96000
-  const remaining = () => deadline - Date.now()
-  const check = () => {
+  const budget = (max: number) => {
     if (signal?.aborted) throw Error('ABORTED')
-    if (remaining() <= 0) throw Error('TIMEOUT')
+    const left = deadline - Date.now()
+    if (left <= 0) throw Error('TIMEOUT')
+    return Math.min(left, max)
   }
-  const call = (args: string[], ms: number) => {
-    check()
-    return port.call(args, Math.min(remaining(), ms), signal)
-  }
-  let session = '',
-    request = ''
-  await port.permit(async () => {
-    // No prompt on launch. Orca can fall back to a terminal even when chat is
-    // requested. Never send planning data until the chat receipt is verified.
-    const opened = receipt(await call(launchArgs(s, route), 30000))
-    if (opened.kind !== 'structured' || !opened.session) throw Error('CHAT_UNAVAILABLE')
-    session = opened.session
-    // Empty background chats may have no open-place row until their first turn.
-    // Confirm the provider from the session itself and require an empty history.
-    const [shown, empty] = await Promise.all([
-      call(['agent', 'show', session], 6000).then(object),
-      call(['agent', 'read', session, '--limit', '1'], 6000).then(object)
-    ])
-    const places = list(shown.places).map(object)
-    if (
-      shown.kind !== 'chat' ||
-      !sameSession(shown.orcaSessionId, session) ||
-      empty.kind !== 'chat' ||
-      !sameSession(empty.orcaSessionId, session) ||
-      empty.agent !== route.agent ||
-      !Array.isArray(empty.entries) ||
-      empty.entries.length ||
-      empty.limited ||
-      places.some(
-        (row) =>
-          row.kind !== 'chat' ||
-          row.agent !== route.agent ||
-          row.worktreeId !== s.id ||
-          (row.hostId && row.hostId !== 'local')
+  budget(1)
+  const temporary = await realpath(tmpdir())
+  if (inFolder(s.path, temporary)) throw Error('NO_RUNTIME')
+  const cwd = await mkdtemp(join(temporary, 'governor-plan-'))
+  try {
+    let pending: Promise<ProcessResult> | undefined
+    await port.permit(async () => {
+      const login = await selectedLogin(s, route, await port.account())
+      await verifyLogin(route.agent, login, (args, input, env) =>
+        run(port.file, args, cwd, budget(10500), input, signal, env)
       )
-    )
-      throw Error('CHAT_UNAVAILABLE')
-    const label =
-      mode === 'ask'
-        ? say(lang, '질문', 'Ask')
-        : mode === 'enhance'
-          ? say(lang, '프롬프트 향상', 'Enhance')
-          : say(lang, '계획', 'Plan')
-    await call(['chat', 'rename', '--session', session, '--name', 'Governor · ' + label], 3500).catch(
-      () => {}
-    )
-    await port.beforeSend()
-    check()
-    if (remaining() < 12000) throw Error('TIMEOUT')
-    const sent = object(await call(['agent', 'send', session, '--text', prompt], 15000))
-    const ack = object(sent.receipt)
-    request = str(ack.requestId, 200)
-    if (
-      sent.status !== 'accepted' ||
-      ack.kind !== 'chat' ||
-      !sameSession(ack.orcaSessionId, session) ||
-      !/^[a-z0-9][\w.-]{5,180}$/i.test(request)
-    )
-      throw Error('SEND_UNCONFIRMED')
-  })
-  check()
-  const seconds = Math.min(80, Math.max(1, Math.floor((remaining() - 5000) / 1000)))
-  const result = object(
-    await call(['agent', 'wait', request, '--timeout', String(seconds)], (seconds + 3) * 1000)
-  )
-  if (result.status === 'timed_out') throw Error('TIMEOUT')
-  if (
-    result.status !== 'done' ||
-    result.outcome !== 'success' ||
-    result.turn !== 'own' ||
-    result.requestId !== request ||
-    !sameSession(result.orcaSessionId, session)
-  )
-    throw Error('UNCONFIRMED_ANSWER')
-  const data = await call(['agent', 'read', session, '--limit', '20'], 9000)
-  check()
-  return plannerAnswer(data, session, route.agent, prompt)
+      await port.beforeSend()
+      const ms = budget(80000)
+      if (ms < 8000) throw Error('TIMEOUT')
+      pending = run(port.file, request.args, cwd, ms, request.input, signal, login.env)
+    })
+    if (!pending) throw Error('ACCOUNT_UNAVAILABLE')
+    const result = await pending
+    budget(1)
+    return plannerAnswer(route.agent, result)
+  } finally {
+    await rm(cwd, { recursive: true, force: true, maxRetries: 2 }).catch(() => {})
+  }
 }

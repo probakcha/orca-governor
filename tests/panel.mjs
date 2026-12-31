@@ -64,6 +64,7 @@ const request = async (name, data) => {
       return { ok: true, data: book }
     case 'usage':
     case 'catalog':
+      if (data.fresh && last.delayUsage) await last.delayUsage
       return { ok: true, data: providers }
     case 'book':
       return { ok: true, data: book }
@@ -108,7 +109,10 @@ const request = async (name, data) => {
               })
       )
       if (['auto', 'plan'].includes(mode)) book.preview = p
-      return { ok: true, data: { preview: p, trace } }
+      return {
+        ok: true,
+        data: { preview: p, trace, refreshUsage: mode === 'ask' || mode === 'enhance' }
+      }
     }
     case 'start':
       assert.equal(data.key, book.preview.key)
@@ -159,19 +163,32 @@ const type = (s, v) => {
 await wait()
 assert.equal($('#heading').textContent, '무엇을 만들고 싶으세요?')
 assert.ok($('#inventory').textContent.includes('78%'))
+assert.match($('#privacy').textContent, /새 Orca 채팅 없이.*실제 구현/)
+assert.match($('#cancel').title, /백그라운드 요청을 중지/)
 type('#goal', '메모 추가')
+let finishUsage
+last.delayUsage = new Promise((done) => {
+  finishUsage = done
+})
 await click('#enhance')
+assert.equal(outbound.at(-1), 'catalog')
+assert.ok($('#busy').hidden)
 assert.ok($('#goal').value.includes('improved'))
+finishUsage()
+await wait()
+delete last.delayUsage
 assert.match($('#transient').textContent, /계획 도우미 · Codex · gpt-example · medium/)
+assert.match($('#transient').textContent, /백그라운드/)
 await click('#undo')
 assert.equal($('#goal').value, '메모 추가')
 await click('[data-mode="ask"]')
-assert.match($('#hint').textContent, /Orca 자동 선택.*읽기 전용/)
+assert.match($('#hint').textContent, /Orca 자동 선택.*백그라운드.*읽기 전용/)
 await click('#submit')
 assert.ok($('#transient').textContent.includes('<img') && !$('#transient img'))
 assert.match($('#transient').textContent, /참고한 파일 2개 · Codex/)
 assert.match($('#transient').textContent, /gpt-example/)
 assert.match($('#transient').textContent, /#1234/)
+assert.match($('#transient details').textContent, /백그라운드/)
 assert.match($('#transient').textContent, /src\/Orders.ts:12–25/)
 assert.match($('#transient').textContent, /실행하지 않음/)
 assert.equal($('#transient details').open, false)

@@ -1,6 +1,13 @@
 import { test } from 'orca/testing'
 import assert from 'node:assert/strict'
-import { askOrca, plannerAnswer } from './orca-planner.ts'
+import { existsSync } from 'node:fs'
+import { mkdtemp, mkdir, rm } from 'node:fs/promises'
+import { tmpdir } from 'node:os'
+import { join } from 'node:path'
+import { roster } from './accounts.ts'
+import { binary, runFile } from './local.ts'
+import { plannerEnv, selectedLogin, verifyLogin } from './planner-runtime.ts'
+import { askOrca, backgroundRequest, plannerAnswer } from './orca-planner.ts'
 import type { PlannerPort } from './orca-planner.ts'
 import { plannerRoute, providersFrom, canPlan } from './router.ts'
 import { preferences } from './types.ts'
@@ -58,188 +65,334 @@ const initial = {
   stats: []
 }
 const route = plannerRoute(initial)!
-const sessionId = 'chat-example'
-const session = 'orca_session_id:' + sessionId
-const requestId = 'request-example'
-const message = 'Use only this supplied example.\n--flag "quoted" & echo hello'
-const entry = (role: string, text: string) => ({ role, text, kind: 'message' })
-const history = (prompt = message) => ({
-  kind: 'chat',
-  orcaSessionId: sessionId,
-  agent: 'codex',
-  state: 'done',
-  limited: false,
-  entries: [entry('user', prompt), entry('assistant', 'Final reply')]
-})
-function harness(override: Record<string, unknown> = {}, guard = async () => {}) {
-  const calls: string[][] = []
-  let lease = false
-  const outputs: Record<string, unknown> = {
-    empty: { orcaSessionId: sessionId, kind: 'chat', agent: 'codex', entries: [], limited: false },
-    launch: { outcome: { kind: 'structured', handle: session } },
-    show: {
-      orcaSessionId: sessionId,
-      kind: 'chat',
-      places: [{ kind: 'chat', agent: 'codex', worktreeId: source.id, hostId: 'local' }]
-    },
-    rename: {},
-    send: { status: 'accepted', receipt: { kind: 'chat', requestId, orcaSessionId: sessionId } },
-    wait: { status: 'done', turn: 'own', outcome: 'success', orcaSessionId: sessionId, requestId },
-    read: history(),
-    ...override
-  }
+const message = 'Read data only\n--model unintended "quoted" && echo text'
+const success = (stdout: string) => ({ code: 0, cut: false, stdout, stderr: '' })
+const stream = (...rows: unknown[]) => success(rows.map((r) => JSON.stringify(r)).join('\n'))
+const agySuccess = stream(
+  { event: 'init' },
+  { event: 'result', result: { status: 'SUCCESS', response: 'OK' } }
+)
+const fakeLogin = {
+  activeAccountId: 'acct',
+  accounts: [{ id: 'acct', email: 'test@example.test' }],
+  currentAccount: { email: 'test@example.test' },
+  chatUsesAgy: true,
+  agyInstalled: true
+}
+const agy = plannerRoute({ ...initial, providers: [catalog('antigravity')] })!
+
+function harness(output = agySuccess, probe = 'test@example.test', check = async () => {}) {
+  const calls: { args: string[]; input: unknown; cwd: string }[] = []
+  let authorized = false
   const port: PlannerPort = {
-    permit: async (send) => {
-      lease = true
+    file: '/trusted/agy',
+    account: async () => fakeLogin,
+    permit: async (start) => {
+      authorized = true
       try {
-        await send()
+        await start()
       } finally {
-        lease = false
+        authorized = false
       }
     },
-    beforeSend: guard,
-    call: async (args) => {
-      const command = args[1] === 'read' && args.at(-1) === '1' ? 'empty' : args[1]
-      assert.equal(lease, ['launch', 'show', 'empty', 'rename', 'send'].includes(command))
-      calls.push(args)
-      const result = outputs[command]
-      if (result instanceof Error) throw result
-      return result
+    beforeSend: check,
+    run: async (file, args, cwd, _ms, input, _signal, env) => {
+      assert.equal(file, '/trusted/agy')
+      assert.notEqual(cwd, source.path)
+      assert.equal(authorized, true)
+      assert.equal(env?.AGY_UNIFIED_LOGIN, '1')
+      assert.equal(env?.ORCA_AGENT_SESSION_ID, undefined)
+      calls.push({ args, input, cwd })
+      return args[0] === 'login' ? success(probe) : output
     }
   }
-  return {
-    port,
-    calls,
-    run: (signal?: AbortSignal, prompt = message) =>
-      askOrca(port, source, route, prompt, 'ask', 'en', signal)
-  }
+  return { calls, port, start: (signal?: AbortSignal) => askOrca(port, source, agy, message, signal) }
 }
 
-test('planner opens only the selected chat, requests its supported effort and submits once after the login check', async () => {
-  const { calls, run } = harness()
-  assert.equal(await run(), 'Final reply')
-  assert.deepEqual(
-    calls.map((c) => c[1]),
-    ['launch', 'show', 'read', 'rename', 'send', 'wait', 'read']
+test('planner verifies the login, then runs exactly once in an isolated directory with no Orca UI commands', async () => {
+  const h = harness()
+  assert.equal(await h.start(), 'OK')
+  assert.equal(h.calls.length, 2)
+  assert.deepEqual(h.calls[0].args, ['login', '--status'])
+  const request = h.calls[1]
+  assert.equal(request.cwd, h.calls[0].cwd)
+  assert.ok(!existsSync(request.cwd))
+  assert.equal(JSON.parse(String(request.input)).message.content[0].text, message)
+  assert.ok(!JSON.stringify(request.args).includes('quoted'))
+  assert.ok(
+    !h.calls.some((c) =>
+      c.args.some((v) =>
+        ['chat', 'launch', 'send', 'terminal', '--resume', '--continue', '--focus'].includes(v)
+      )
+    )
   )
-  assert.deepEqual(calls[0], [
-    'agent',
-    'launch',
-    '--worktree',
-    source.selector,
-    '--agent',
-    'codex',
-    '--surface',
-    'chat',
-    '--model',
-    'model-astra',
-    '--effort',
-    'xhigh'
-  ])
-  assert.deepEqual(calls[4], ['agent', 'send', session, '--text', message])
-  assert.equal(calls[5][2], requestId)
-  assert.equal(calls[6][2], session)
-  assert.doesNotMatch(JSON.stringify(calls), /example\.test|#|--focus|--retry/)
+  assert.ok(request.args.includes('--no-server'))
+  assert.ok(request.args.includes('--sandbox'))
+  assert.ok(request.args.includes('--disable-slash-commands'))
 })
-test('no brief is sent after a terminal fallback, an unaddressable tab, a changed login or cancellation', async () => {
-  for (const launch of [
-    { outcome: { kind: 'terminal', handle: session } },
-    { outcome: { kind: 'structured', handle: 'term' } }
-  ]) {
-    const { calls, run } = harness({ launch })
-    await assert.rejects(run(), /CHAT_UNAVAILABLE/)
-    assert.equal(calls.length, 1)
-  }
-  for (const mismatch of [
-    { agent: 'claude' },
-    { worktreeId: 'elsewhere' },
-    { hostId: 'remote' },
-    { kind: 'terminal' }
-  ]) {
-    const wrong = harness({
-      show: {
-        orcaSessionId: sessionId,
-        kind: 'chat',
-        places: [{ kind: 'chat', agent: 'codex', worktreeId: source.id, ...mismatch }]
-      }
-    })
-    await assert.rejects(wrong.run(), /CHAT_UNAVAILABLE/)
-    assert.equal(wrong.calls.length, 3)
-  }
-  const fresh = { orcaSessionId: sessionId, kind: 'chat', places: [] }
-  assert.equal(await harness({ show: fresh }).run(), 'Final reply')
-  await assert.rejects(harness({ show: fresh, empty: history() }).run(), /CHAT_UNAVAILABLE/)
-  const x = harness({}, async () => {
-    throw Error('ACCOUNT_CHANGED')
-  })
-  await assert.rejects(x.run(), /ACCOUNT_CHANGED/)
-  assert.ok(!x.calls.find((c) => c[1] === 'send'))
-  const abort = new AbortController()
-  const y = harness({}, async () => abort.abort())
-  await assert.rejects(y.run(abort.signal), /ABORTED/)
-  assert.equal(
-    y.calls.some((c) => c[1] === 'send'),
-    false
-  )
-  const z = harness()
-  await assert.rejects(z.run(undefined, '"'.repeat(16000)), /BRIEF_TOO_LARGE/)
-  await assert.rejects(z.run(abort.signal), /ABORTED/)
-  assert.equal(z.calls.length, 0)
-})
-test('missing, ambiguous and failed receipts never cause a resend or an unverified read', async () => {
-  for (const patch of [
-    { send: new Error('TIMEOUT') },
-    { send: { status: 'accepted', receipt: { requestId, kind: 'chat', orcaSessionId: 'different' } } },
-    { send: { status: 'refused' } },
-    { wait: { status: 'timed_out' } },
-    { wait: { status: 'unproven' } },
-    ...[
-      { turn: 'shared' },
-      { outcome: 'failure' },
-      { orcaSessionId: 'other' },
-      { requestId: 'different' }
-    ].map((v) => ({
-      wait: {
-        status: 'done',
-        requestId,
-        orcaSessionId: sessionId,
-        outcome: 'success',
-        turn: 'own',
-        ...v
-      }
-    }))
-  ]) {
-    const { calls, run } = harness(patch)
-    await assert.rejects(run())
-    assert.equal(calls.filter((c) => c[1] === 'send').length, 1)
+test('model and reasoning use supported flags, with no question, excerpt or login data in arguments', () => {
+  for (const agent of ['codex', 'claude', 'antigravity']) {
+    const selected = plannerRoute({ ...initial, providers: [catalog(agent)] })!
+    const { args, input } = backgroundRequest(selected, message)
+    assert.equal(args[args.indexOf('--model') + 1], selected.model)
+    assert.equal(args[args.indexOf('--effort') + 1], selected.effort)
+    assert.doesNotMatch(JSON.stringify(args), /quoted|example\.test|acct/)
+    assert.ok(input.includes('quoted'))
+    if (agent === 'codex') {
+      for (const flag of [
+        '--ephemeral',
+        '--ignore-user-config',
+        'read-only',
+        '--no-subagents',
+        '--no-read-memories',
+        '--json'
+      ])
+        assert.ok(args.includes(flag))
+      assert.equal(args.at(-1), '-')
+    }
+    if (agent === 'claude') {
+      assert.ok(args.includes('--no-session-persistence') && args.includes('--restricted'))
+      assert.equal(args[args.indexOf('--tools') + 1], '')
+    }
+    if (agent === 'antigravity') {
+      const settings = JSON.parse(args[args.indexOf('--settings') + 1])
+      assert.equal(settings.allowNonWorkspaceAccess, false)
+      assert.ok(settings.permissions.deny.includes('read_file(*)'))
+    }
     assert.equal(
-      calls.some((c) => c[1] === 'read' && c.at(-1) !== '1'),
+      backgroundRequest({ ...selected, effort: '' }, message).args.includes('--effort'),
       false
     )
   }
+  assert.throws(() => backgroundRequest({ ...route, model: '--x' }, message), /ACCOUNT_UNAVAILABLE/)
+  assert.throws(() => backgroundRequest(route, 'a'.repeat(48001)), /BRIEF_TOO_LARGE/)
+  assert.throws(() => backgroundRequest({ ...route, agent: 'other' }, message), /ACCOUNT_UNAVAILABLE/)
 })
-test('only the complete reply to this exact planning turn is accepted', () => {
-  const h = history()
-  const [user, answer] = h.entries
-  for (const patch of [
-    { agent: 'other' },
-    { orcaSessionId: 'other' },
-    { limited: true },
-    { kind: 'terminal' },
-    { state: 'working' },
-    { entries: [answer] },
-    { entries: [user, user, answer] },
-    { entries: [user, answer, user] },
-    { entries: [user, { kind: 'tool' }, answer] },
-    { entries: [user, { ...answer, tools: [{}] }] },
-    { entries: [user, { ...answer, shortened: true }] },
-    { entries: [user, { ...answer, text: '' }] },
-    { entries: [entry('user', 'something else'), answer] }
-  ])
-    assert.throws(
-      () => plannerAnswer({ ...h, ...patch }, session, route.agent, message),
-      /UNCONFIRMED_ANSWER/
+test('mismatched accounts, missing runtimes, cancellation and revoked policy never dispatch', async () => {
+  for (const address of [
+    '',
+    'other@example.test',
+    'badtest@example.test',
+    'test@example.test and other@example.test'
+  ]) {
+    const h = harness(agySuccess, address)
+    await assert.rejects(h.start(), /ACCOUNT_CHANGED/)
+    assert.equal(h.calls.length, 1)
+    assert.ok(!existsSync(h.calls[0].cwd))
+  }
+  const missing = harness()
+  missing.port.file = ''
+  await assert.rejects(missing.start(), /NO_RUNTIME/)
+  assert.equal(missing.calls.length, 0)
+  const stale = harness()
+  stale.port.account = async () => ({ ...fakeLogin, activeAccountId: 'replaced' })
+  await assert.rejects(stale.start(), /ACCOUNT_CHANGED/)
+  assert.equal(stale.calls.length, 0)
+  const changed = harness(agySuccess, undefined, async () => {
+    throw Error('GROUP_CHANGED')
+  })
+  await assert.rejects(changed.start(), /GROUP_CHANGED/)
+  assert.equal(changed.calls.length, 1)
+  const ac = new AbortController()
+  const cancelled = harness(agySuccess, undefined, async () => ac.abort())
+  await assert.rejects(cancelled.start(ac.signal), /ABORTED/)
+  await assert.rejects(cancelled.start(ac.signal), /ABORTED/)
+  assert.equal(cancelled.calls.length, 1)
+})
+test('cancelling a live request stops its child, discards partial output and cleans up without a retry', async () => {
+  const h = harness()
+  const original = h.port.run!
+  const ac = new AbortController()
+  let seen = ''
+  h.port.run = async (file, args, cwd, ms, input, signal, env) => {
+    const result = await original(file, args, cwd, ms, input, signal, env)
+    if (args[0] === 'login') return result
+    // A real child waits on stdin. Split a UTF-8 character between replies.
+    const script = [
+      "process.stdin.once('data', () => {",
+      "  const b = Buffer.from(JSON.stringify({ progress: '준비' }) + '\\n')",
+      "  const end = b.indexOf('준') + 1",
+      '  process.stdout.write(b.subarray(0, end))',
+      '  setTimeout(() => process.stdout.write(b.subarray(end)), 20)',
+      '})',
+      'process.stdin.resume()'
+    ].join('\n')
+    return runFile(
+      binary('node', cwd),
+      ['-e', script],
+      cwd,
+      6000,
+      {
+        first: 'start\n',
+        next: (row) => {
+          seen = String(row.progress)
+          ac.abort()
+          return undefined
+        }
+      },
+      signal
     )
+  }
+  await assert.rejects(h.start(ac.signal), /ABORTED/)
+  assert.equal(seen, '준비')
+  assert.equal(h.calls.length, 2)
+  assert.ok(!existsSync(h.calls[1].cwd))
+})
+test('only verified final output is accepted, never a partial answer or a tool operation', async () => {
+  const done = { type: 'turn.completed' }
+  const text = { type: 'item.completed', item: { type: 'agent_message', text: 'Final' } }
+  const result = { type: 'result', subtype: 'success', is_error: false, num_turns: 1, result: 'Answer' }
+  assert.equal(plannerAnswer('codex', stream(text, done)), 'Final')
+  assert.equal(plannerAnswer('claude', stream(result)), 'Answer')
+  assert.equal(plannerAnswer('antigravity', agySuccess), 'OK')
+  for (const failed of [
+    stream(text),
+    stream(text, { type: 'turn.failed' }),
+    stream(text, { type: 'error' }, done),
+    stream({ type: 'item.started', item: { type: 'command_execution' } }, text, done),
+    stream(text, done, done)
+  ]) {
+    assert.throws(() => plannerAnswer('codex', failed))
+  }
+  for (const patch of [
+    { is_error: true },
+    { num_turns: 2 },
+    { permission_denials: [{}] },
+    { result: ' ' },
+    { subtype: 'error' }
+  ]) {
+    assert.throws(() => plannerAnswer('claude', stream({ ...result, ...patch })))
+  }
+  for (const failed of [
+    stream({ event: 'result', result: { status: 'ERROR', response: 'Partial' } }),
+    { ...agySuccess, code: 1 },
+    { ...agySuccess, cut: true },
+    success('{"event":"tool_call"}\n' + agySuccess.stdout),
+    success('not JSON')
+  ]) {
+    const h = harness(failed)
+    await assert.rejects(h.start())
+    assert.equal(h.calls.length, 2)
+    assert.ok(!existsSync(h.calls[0].cwd))
+  }
+})
+
+test('planner processes never inherit another user login, provider override, Orca session or shell command', () => {
+  const vars = plannerEnv({
+    HOME: 'C:/local',
+    CODEX_HOME: 'wrong',
+    CLAUDE_CONFIG_DIR: 'wrong',
+    OPENAI_API_KEY: 'no',
+    GEMINI_API_KEY: 'do not use',
+    ANTHROPIC_BASE_URL: 'override',
+    ORCA_AGENT_SESSION_ID: 'session',
+    ORCA_PAIRING_CODE: 'hidden',
+    NODE_OPTIONS: '--require file',
+    HTTPS_PROXY: 'http://someone@example.test',
+    AGY_UNIFIED_LOGIN: 'wrong'
+  })
+  assert.deepEqual(vars, { HOME: 'C:/local' })
+})
+test('uses a verified managed Codex home, rejects other memberships and never asks for credentials', async () => {
+  const root = await mkdtemp(join(tmpdir(), 'governor-profile-'))
+  const host = {
+    activeAccountId: 'primary',
+    accounts: [
+      {
+        id: 'primary',
+        managedHomeRuntime: 'host',
+        email: 'a@example.test',
+        providerAccountId: 'id-selected'
+      }
+    ]
+  }
+  const key = roster('codex', host)[0].key
+  const home = join(root, 'codex-accounts', 'primary', 'home')
+  const expected = { ...route, account: { ...route.account!, key } }
+  try {
+    await assert.rejects(selectedLogin(source, expected, host, root), /ACCOUNT_UNAVAILABLE/)
+    await mkdir(home, { recursive: true })
+    const login = await selectedLogin(source, expected, host, root)
+    assert.equal(login.env.CODEX_HOME, home)
+    for (const v of ['id-selected', 'another']) {
+      const run = () =>
+        verifyLogin('codex', login, async (args, conversation) => {
+          assert.deepEqual(args, ['app-server', '--listen', 'stdio://'])
+          if (typeof conversation === 'string') throw Error('missing probe')
+          const q = conversation.next({ id: 1, result: { codexHome: home } })
+          assert.ok(q?.includes('account/read') && q.includes('"refreshToken":false'))
+          assert.equal(
+            conversation.next({
+              id: 2,
+              result: {
+                account: { type: 'chatgpt', email: 'a@example.test' },
+                workspaceRouting: { chatgptAccountId: v }
+              }
+            }),
+            null
+          )
+          return success('')
+        })
+      if (v === 'id-selected') await run()
+      else await assert.rejects(run(), /ACCOUNT_CHANGED/)
+    }
+    await assert.rejects(
+      selectedLogin({ ...source, path: root }, expected, host, root),
+      /ACCOUNT_UNAVAILABLE/
+    )
+  } finally {
+    await rm(root, { recursive: true, force: true })
+  }
+})
+test('Claude verifies both the profile and organization before sending data', async () => {
+  const root = await mkdtemp(join(tmpdir(), 'governor-claude-'))
+  const home = join(root, 'claude-profiles', 'one', 'home')
+  const record = { id: 'one', email: 'org@example.test', organizationUuid: 'org', home }
+  const raw = { accounts: [record], activeAccountId: 'one' }
+  const key = roster('claude', raw)[0].key
+  const expected = { ...route, agent: 'claude', account: { ...route.account!, key } }
+  try {
+    await mkdir(home, { recursive: true })
+    const login = await selectedLogin(source, expected, raw, root)
+    assert.equal(login.env.CLAUDE_CONFIG_DIR, home)
+    const check = (change: object) =>
+      verifyLogin('claude', login, async (args) => {
+        assert.deepEqual(args, ['auth', 'status', '--json'])
+        return stream({
+          loggedIn: true,
+          orgId: 'org',
+          email: record.email,
+          configDirectory: home,
+          ...change
+        })
+      })
+    await check({})
+    for (const mismatch of [
+      { loggedIn: false },
+      { orgId: 'other' },
+      { email: 'different@example.test' },
+      { configDirectory: root }
+    ])
+      await assert.rejects(check(mismatch), /ACCOUNT_CHANGED/)
+    await assert.rejects(
+      selectedLogin(source, expected, { ...raw, accounts: [{ ...record, home: root }] }, root),
+      /ACCOUNT_CHANGED/
+    )
+  } finally {
+    await rm(root, { recursive: true, force: true })
+  }
+})
+test('missing background tools cannot start a visible planner or change writer availability', async () => {
+  const p = await draft({ ...initial, mode: 'auto', planningProviders: [] }, undefined, async () => {
+    throw Error('must not run')
+  })
+  assert.equal(p.plan.source, 'local')
+  assert.ok(p.reviews.includes(p.plan.note))
+  assert.equal(p.tasks[0].route?.agent, 'codex')
+  const other = catalog('claude')
+  const r = await draft({ ...initial, planningProviders: [other] }, undefined, async () => 'Result')
+  assert.equal(r.plan.plannerRoute?.agent, 'claude')
+  assert.equal(r.plan.background, true)
 })
 
 test('all four entry points use the planner route independently of the writer and keep its selection visible', async () => {

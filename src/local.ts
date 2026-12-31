@@ -1,5 +1,6 @@
 import { spawn } from 'node:child_process'
 import { createHash } from 'node:crypto'
+import { StringDecoder } from 'node:string_decoder'
 import { constants, accessSync, existsSync, realpathSync, statSync } from 'node:fs'
 import { lstat, realpath } from 'node:fs/promises'
 import { homedir } from 'node:os'
@@ -26,7 +27,7 @@ const trustedDirs = [
   '/usr/bin',
   ...(process.env.PATH || '').split(delimiter)
 ].filter((p) => p && isAbsolute(p) && (!win || /^[a-z]:[\\/]/i.test(p)))
-function inFolder(base: string, p: string) {
+export function inFolder(base: string, p: string) {
   const sub = relative(resolve(base), resolve(p))
   return !sub || (!isAbsolute(sub) && sub !== '..' && !sub.startsWith('..' + sep))
 }
@@ -36,6 +37,9 @@ export function binary(name: string, avoid: string): string {
     !win && name === 'orca' && process.platform === 'linux' ? ['orca-ide'] : [name + (win ? '.exe' : '')]
   const candidates = trustedDirs.flatMap((dir) => names.map((n) => join(dir, n)))
   if (name === 'orca' && process.env.ORCA_CLI_COMMAND) candidates.unshift(process.env.ORCA_CLI_COMMAND)
+  return executable(candidates, avoid)
+}
+export function executable(candidates: string[], avoid: string) {
   for (const c of candidates)
     try {
       if (!isAbsolute(c) || inFolder(avoid, c) || !existsSync(c) || !statSync(c).isFile()) continue
@@ -49,17 +53,22 @@ export function binary(name: string, avoid: string): string {
   return ''
 }
 export type ProcessResult = { code: number; stdout: string; stderr: string; cut: boolean }
+export type Dialogue = {
+  first: string
+  next: (reply: RecordValue) => string | null | undefined
+}
 export function runFile(
   file: string,
   args: string[],
   cwd: string,
   ms = 15000,
-  input = '',
-  signal?: AbortSignal
+  input: string | Dialogue = '',
+  signal?: AbortSignal,
+  environment?: NodeJS.ProcessEnv
 ): Promise<ProcessResult> {
   if (!file || !isAbsolute(file)) throw new Error('CLI_UNAVAILABLE')
   if (signal?.aborted) throw new Error('ABORTED')
-  const env = { ...process.env }
+  const env = { ...(environment ?? process.env) }
   delete env.NODE_TEST_CONTEXT
   delete env.ELECTRON_RUN_AS_NODE
   for (const key of Object.keys(env))
@@ -112,7 +121,33 @@ export function runFile(
     proc.on('error', () => done('START_FAILED'))
     proc.on('close', (c) => done(undefined, c ?? 1))
     proc.stdin.on('error', () => {})
-    proc.stdin.end(input)
+    if (typeof input === 'string') proc.stdin.end(input)
+    else {
+      // The Codex account probe needs a completed initialization before it can
+      // ask for identity. Closing stdin early cancels outstanding RPCs.
+      const decoder = new StringDecoder('utf8')
+      let tail = ''
+      proc.stdout.on('data', (chunk: Buffer) => {
+        if (settled || proc.stdin.writableEnded) return
+        if (cut) return done('RESPONSE_TOO_LARGE')
+        const lines = (tail + decoder.write(chunk)).split('\n')
+        tail = lines.pop()!
+        try {
+          for (const line of lines) {
+            if (!line.trim()) continue
+            const next = input.next(object(JSON.parse(line)))
+            if (next === null) {
+              proc.stdin.end()
+              return
+            }
+            if (next) proc.stdin.write(next)
+          }
+        } catch {
+          done('ACCOUNT_UNAVAILABLE')
+        }
+      })
+      proc.stdin.write(input.first)
+    }
   })
 }
 export function redact(v: string, n = 450): string {
@@ -138,8 +173,6 @@ export async function cli(cwd: string, args: string[], ms = 25000, signal?: Abor
   } catch {
     throw new Error('BAD_CLI_REPLY')
   }
-  if (args[0] === 'agent' && args[1] === 'wait' && object(msg.result).status === 'timed_out')
-    throw Error('TIMEOUT')
   if (!msg.ok || r.code !== 0) {
     const err = object(msg.error)
     const code = str(err.code, 70)

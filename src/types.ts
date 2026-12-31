@@ -119,6 +119,7 @@ export type Plan = {
   risk: boolean
   source: string
   plannerRoute?: Route
+  background?: boolean
   note: string
   answer: string
 }

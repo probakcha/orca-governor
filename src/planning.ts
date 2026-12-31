@@ -234,8 +234,8 @@ Use 1 to ${Math.min(4, limit)} ordered steps. Each step should be a complete uni
 ${rules}
 DATA ${JSON.stringify({ goal, projectFolder: c.root, stack: c.stack, projectGuides: c.hints, possibleRelatedFiles: c.paths, availableChecks: checksFound(c) })}`
 }
-// Production supplies the Orca transport behind the same account gate used by
-// execution. No independent provider CLI or unguarded default is available.
+// The background planner and implementation share Orca's account gate.
+// Keep provider availability for planning separate from execution routing.
 type Advisor = (source: Source, route: Route, prompt: string, signal?: AbortSignal) => Promise<string>
 export type BriefInput = {
   review?: Review
@@ -245,6 +245,7 @@ export type BriefInput = {
   lang: Lang
   policy: Preferences
   providers: Provider[]
+  planningProviders?: Provider[]
   context: Context
   stats: Metric[]
 }
@@ -280,7 +281,7 @@ export async function draft(i: BriefInput, signal?: AbortSignal, ask?: Advisor):
     return prepare(i, base)
   }
   let plan = base
-  const advisor = plannerRoute(i)
+  const advisor = plannerRoute({ ...i, providers: i.planningProviders ?? i.providers })
   let issue = ''
   if (advisor && ask) {
     try {
@@ -297,6 +298,7 @@ export async function draft(i: BriefInput, signal?: AbortSignal, ask?: Advisor):
           ? { ...base, source: advisor.agent, answer: plainAnswer(text, l) }
           : normalizePlan(text, base, advisor.agent)
       plan.plannerRoute = advisor
+      plan.background = true
     } catch (e) {
       if (signal?.aborted) throw new Error('ABORTED')
       const code = e instanceof Error ? e.message : ''
@@ -310,14 +312,14 @@ export async function draft(i: BriefInput, signal?: AbortSignal, ask?: Advisor):
         code === 'TIMEOUT'
           ? say(
               l,
-              '계획 도우미의 응답 시간이 지났습니다. 새 요청을 보내기 전에 Orca 채팅을 확인해 주세요.',
-              'The planner timed out. Check its Orca chat before trying again.'
+              '백그라운드 요청 시간이 초과되었습니다. 자동으로 다시 보내지 않습니다.',
+              'The background planner timed out. The request will not be resent automatically.'
             )
-          : code === 'CHAT_UNAVAILABLE'
+          : code === 'NO_RUNTIME'
             ? say(
                 l,
-                'Orca 채팅을 열 수 없어 요청을 보내지 않았습니다.',
-                'Orca could not open a chat. Nothing was sent.'
+                '백그라운드 도우미를 실행할 수 없어 요청을 보내지 않았습니다.',
+                'The background planner is unavailable. Nothing was sent.'
               )
             : code === 'BRIEF_TOO_LARGE'
               ? say(
@@ -338,15 +340,15 @@ export async function draft(i: BriefInput, signal?: AbortSignal, ask?: Advisor):
                   )
                 : say(
                     l,
-                    '계획 도우미의 답변을 확인하지 못했습니다. 중복 요청을 피하려면 Orca 채팅을 먼저 확인해 주세요.',
-                    'The reply could not be verified. Check the Orca chat before trying again.'
+                    '백그라운드 도우미의 답변을 확인하지 못했습니다. 요청을 다시 보내지 않았습니다.',
+                    'The background reply could not be verified. The request was not resent.'
                   )
     }
   } else if (p.planner !== 'local')
     issue = say(
       l,
-      '계정·모델·예비 사용량 조건에 맞는 Orca 도우미가 없습니다.',
-      'No Orca planner matches the account, model and reserve settings.'
+      '계정·모델·예비 사용량 조건에 맞는 Orca 백그라운드 도우미가 없습니다.',
+      'No background Orca planner matches the account, model and reserve settings.'
     )
   if (issue && mode !== 'ask') issue += say(l, ' 로컬 초안을 검토해 주세요.', ' Review the local draft.')
   if (mode === 'ask' && !plan.answer) {
