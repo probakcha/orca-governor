@@ -1,13 +1,28 @@
 import { dirname, basename } from 'node:path'
 import { fileURLToPath } from 'node:url'
 import { cli, contextFor } from './local.ts'
-import { governorQuestion, governorVersion, manifest, projectFile, terms } from './project.ts'
+import {
+  allowedPaths,
+  checkCancelled,
+  governorQuestion,
+  governorVersion,
+  manifest,
+  projectFile,
+  terms
+} from './project.ts'
 import { checkNames, list, object, say, str } from './types.ts'
 import type { Context, Lang, Source, Material } from './types.ts'
 
-type Excerpt = { path: string; start: number; end: number; text: string }
+import { isReview } from './intent.ts'
+import { packEvidence, ranges, numbered } from './evidence.ts'
+import type { Assessment } from './findings.ts'
+import type { Candidate, Excerpt, ReviewEvidence } from './evidence.ts'
 type Health = { version: string; status: string; restarts: number; consent: boolean }
 export type Review = {
+  evidence?: ReviewEvidence
+  assessment?: Assessment
+  verify?: (extra?: Excerpt) => Promise<void>
+  recheck?: { range: string; model: string; effort: string }
   material?: Material
   files: Excerpt[]
   origin: 'workspace' | 'plugin' | 'unavailable'
@@ -78,21 +93,45 @@ function relevant(goal: string, c: Context) {
   return c.paths.some((f) => words.some((w) => basename(f).toLowerCase().includes(w)))
 }
 
+function redactedRows(text: string) {
+  const rows = text
+    .split(/\r\n|[\r\n\u2028\u2029]/)
+    .slice(0, 5000)
+    .map((line) =>
+      line.length > 550 || sensitive.test(line) || unsafeLine.test(line) ? '…' : line.trimEnd()
+    )
+  return rows
+}
+
+// Recheck access and exact visible lines at the send boundary. The helper
+// cannot name any new files, even in a follow-up response.
+async function verifyExcerpts(base: string, files: Excerpt[], signal?: AbortSignal) {
+  const paths = [...new Set(files.map((f) => f.path))]
+  const allowed = await allowedPaths(base, paths, paths.length, signal)
+  if (allowed.length !== paths.length) throw Error('CHANGED')
+  for (const path of paths) {
+    const text = await projectFile(base, path, 160000, signal)
+    checkCancelled(signal)
+    if (!text || privateBlock.test(text)) throw Error('CHANGED')
+    const rows = redactedRows(text)
+    for (const f of files.filter((f) => f.path === path)) {
+      if (numbered(f).some((r) => rows[r.line - 1] !== r.text)) throw Error('CHANGED')
+    }
+  }
+}
+
 function excerpt(
   path: string,
   text: string,
   words: string[],
   budget: number,
   position: number,
-  goal: string
+  goal: string,
+  redacted?: Map<string, string[]>
 ) {
   if (!text || privateBlock.test(text)) return
-  const rows = text
-    .split(/\r?\n/)
-    .slice(0, 5000)
-    .map((line) =>
-      line.length > 550 || sensitive.test(line) || unsafeLine.test(line) ? '…' : line.trimEnd()
-    )
+  const rows = redactedRows(text)
+  redacted?.set(path, rows)
   const scores = rows.map((s) => {
     const lower = s.toLowerCase()
     const hits = words.reduce((n, w) => n + Number(lower.includes(w)), 0)
@@ -171,18 +210,23 @@ export async function excerpts(
   goal: string,
   c: Context,
   signal?: AbortSignal,
-  planning = false
+  planning = false,
+  review?: Review
 ) {
   if (c.choices?.length || (!planning && !relevant(goal, c))) return []
   const words = terms(goal)
   const paths = [...new Set([...c.hints, ...c.paths])].slice(0, 38)
-  const found = []
+  const detailed = !planning && !!review && isReview(goal)
+  const redacted = detailed ? new Map<string, string[]>() : undefined
+  const found: Candidate[] = []
   const content = new Map<string, string>()
   const self = governorQuestion(goal)
   for (const [i, path] of paths.entries()) {
     if (signal?.aborted) throw Error('ABORTED')
-    const input = await projectFile(base, path)
-    const hit = excerpt(path, input, words, /\.md$/i.test(path) ? 1100 : 1800, i, goal)
+    const input = await projectFile(base, path, 160000, signal)
+    checkCancelled(signal)
+    const hit = excerpt(path, input, words, /\.md$/i.test(path) ? 1100 : 1800, i, goal, redacted)
+    checkCancelled(signal)
     if (!hit) continue
     if (goal.toLowerCase().includes(basename(path).toLowerCase())) hit.relevance += 1000
     if (words.some((w) => basename(path).toLowerCase().includes(w))) hit.relevance += 110
@@ -194,8 +238,13 @@ export async function excerpts(
     found.push(hit)
   }
   found.sort((a, b) => b.relevance - a.relevance)
-  const primary = found.filter((h) => content.has(h.snippet.path)).slice(0, 2)
+  const candidates = found.filter((h) => content.has(h.snippet.path))
+  const named = detailed
+    ? candidates.filter((h) => goal.toLowerCase().includes(basename(h.snippet.path).toLowerCase()))
+    : []
+  const primary = (named.length ? named : candidates).slice(0, 2)
   for (const lead of primary) {
+    checkCancelled(signal)
     const focus = relatedSymbols(lead.snippet.text)
     for (const hit of found) {
       if (primary.includes(hit) || testFile.test(hit.snippet.path)) continue
@@ -216,6 +265,7 @@ export async function excerpts(
         goal
       )
       if (related && hit.relevance < 850) {
+        hit.paired = true
         hit.snippet = related.snippet
         hit.relevance += 70
       }
@@ -233,6 +283,11 @@ export async function excerpts(
     for (const hit of found) if (c.dirty.includes(hit.snippet.path)) hit.relevance += 90
   }
   found.sort((a, b) => b.relevance - a.relevance)
+  if (review && redacted && content.size) {
+    const pack = await packEvidence(goal, found, content, redacted, signal)
+    review.evidence = pack.evidence
+    return pack.files
+  }
   const files: Excerpt[] = []
   const doc = found.find((x) => /\.md$/i.test(x.snippet.path))
   let left = 12000
@@ -259,17 +314,22 @@ export async function reviewFor(
   enabled: boolean,
   signal?: AbortSignal,
   installed = ownPackage,
-  state = async () => healthFrom(await cli(s.path, ['plugin', 'list'], 5000))
+  state = async () => healthFrom(await cli(s.path, ['plugin', 'list'], 5000, signal))
 ) {
+  checkCancelled(signal)
   const review: Review = { enabled, files: [], origin: 'workspace' }
   let base = s.path
   if (governorQuestion(goal) && !(context.choices?.length && context.governorVersion)) {
     review.health = await state().catch(() => undefined)
+    checkCancelled(signal)
     if (!context.governorVersion || /설치(?:된|한|본)|installed (?:orca )?governor/i.test(goal)) {
       base = await installed()
       const own =
         base &&
-        (await contextFor({ ...s, path: base, project: null }, [], 0, goal, true).catch(() => null))
+        (await contextFor({ ...s, path: base, project: null }, [], 0, goal, true, signal).catch(
+          () => null
+        ))
+      checkCancelled(signal)
       if (own && own.governorVersion) {
         context = own
         review.origin = 'plugin'
@@ -292,7 +352,13 @@ export async function reviewFor(
     }
   }
   if (enabled && review.origin !== 'unavailable')
-    review.files = await excerpts(base, goal, context, signal)
+    review.files = await excerpts(base, goal, context, signal, false, review)
+  checkCancelled(signal)
+  if (review.files.length)
+    review.verify = async (extra) => {
+      if (extra && !review.evidence?.targets.some((t) => t.extra === extra)) throw Error('CHANGED')
+      await verifyExcerpts(base, extra ? [...review.files, extra] : review.files, signal)
+    }
   return { review, context }
 }
 
@@ -301,7 +367,11 @@ export function reviewTrace(review: Review) {
     origin: review.origin,
     enabled: review.enabled,
     health: review.health,
-    files: review.files.map(({ path, start, end }) => path + ':' + start + '–' + end)
+    stats: review.assessment?.stats,
+    recheck: review.recheck,
+    files: review.files.map(ranges),
+    analyzed: review.evidence?.analyzed,
+    parsed: review.evidence?.parsed
   }
 }
 export function plainAnswer(answer: string, lang: Lang) {

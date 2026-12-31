@@ -1,4 +1,4 @@
-# Governor 4.0.0 for Orca
+# Governor 5.0.0 for Orca
 
 [한국어 안내](README.ko.md) · [Plugin page](https://orca.dev/plugins/probakcha/orca-governor) · [Releases](https://github.com/probakcha/orca-governor/releases)
 
@@ -19,10 +19,10 @@ orca plugin update probakcha.governor
 For a new GitHub installation, review the access notice and run the approval command Orca prints only if you agree.
 
 ```sh
-orca plugin install probakcha/orca-governor@v4.0.0
+orca plugin install probakcha/orca-governor@v5.0.0
 ```
 
-Version 4.0 uses the same Orca permissions as 3.1, including `history:read` for session totals. Reading local session files requires a separate opt-in for each workspace. Review the access shown by Orca when upgrading. Open with `orca plugin open probakcha.governor`. The update preserves workspace preferences, history, account groups and statistics. Regenerate an old preview for current project and account information. There is no automatic replay on upgrade. Governor supports local folders and Git worktrees. SSH, WSL and paired servers are excluded.
+Version 5.0 uses the same Orca permissions as 4.0, including `history:read` for session totals. Reading local session files requires a separate opt-in for each workspace. Review the access shown by Orca when upgrading. Open with `orca plugin open probakcha.governor`. The update preserves workspace preferences, history, account groups and statistics. Regenerate an old preview for current project and account information. There is no automatic replay on upgrade. Governor supports local folders and Git worktrees. SSH, WSL and paired servers are excluded.
 
 ## From goal to result
 
@@ -34,14 +34,16 @@ Version 4.0 uses the same Orca permissions as 3.1, including `history:read` for 
 
 ## Choose Ultra and Persistent separately
 
-Open **Settings → Models, limits & verification → Codex execution**. Both options start off for new installations and upgrades. Each is independent and saved per workspace.
+Open **Settings → Models, limits & verification → Codex execution**. Both start off for a new installation. Upgrades keep your workspace choices.
+
+**Turning either option on sets the preference to Quality.** The priority selector stays locked as long as one option is on. Turn both off to restore your previous choice, even after a reload. Model pins, exclusions, reserves and separate group allocation rules still apply.
 
 | Option | When Auto considers it |
 | --- | --- |
 | Ultra | Complex work involving multiple modules or parallel tasks. Codex can delegate to other agents. |
 | Persistent | Explicit requests to keep working for a long time. The current step still has acceptance criteria and stop conditions. |
 
-Enable either or both. **Reasoning effort → Auto** selects one effort per launch and keeps simple tasks on ordinary levels. Economy and high-impact work skip automatic selection of these options. To require one, select it under **Reasoning effort**. A pinned effort holds the launch if it loses support or would cross the reserve.
+Enable either or both. **Reasoning effort → Auto** selects one effort per launch and keeps simple tasks on ordinary levels. Governor skips automatic selection of the extended modes for high-impact work. To require one, select it under **Reasoning effort**. A pinned effort holds the launch if it loses support or would cross the reserve.
 
 Governor uses the live Orca catalog and requires a supporting Codex model and known quota. Delegation and long-running work can increase usage. The launch limit counts implementation requests sent by Governor. It cannot cap internal delegation or tokens. Ask, planning and analytics use a separate background planner with ordinary reasoning levels.
 
@@ -71,11 +73,25 @@ Governor uses the live Orca catalog and requires a supporting Codex model and kn
 
 Governor looks for a project in the current workspace, up to three levels and 64 directories deep. A unique project or a project named in your request takes priority. If there are several plausible targets, select one in the panel.
 
-Expand **Source files** below an answer to see the sampled line ranges and detected test and build commands. Governor starts no implementation steps or project checks in Ask. Review suggestions against the cited files. Include a location such as `src/worker.ts:100` to focus the review.
+Expand the review scope below the answer to see how many files Governor examined locally, the lines shared and the number of model calls. Add a location such as `src/worker.ts:100` to focus a question. Ask runs no project code or tests.
+
+### Reading a review
+
+![Sample export review with cited evidence and open questions](assets/review-en.png)
+
+- **Cross-referenced code** means Governor matched the references to supplied lines and a related caller, definition or additional evidence. Runtime behavior still needs testing.
+- **Needs verification** marks uncertain findings. Governor explains counterevidence when a limit appears unreachable. For example, if the observed producer supplies at most six guides and 32 other files, a limit of 38 cannot truncate that input. Other paths remain open.
+- Governor drops findings that cite missing, redacted or out-of-range lines. It marks unstructured prose as unverified.
+
+Governor examines up to 32 permitted source candidates plus six guides. Excluded paths make room for the next ranked candidates. A bundled [Babel parser](vendor/babel-parser/README.md) finds JavaScript and TypeScript callers, producers, array bounds, conditions and tests in the local sample. It can miss dynamic dispatch and mutations. Unsupported syntax and other languages use text matching.
+
+The usual review takes one model call. **Quality** can add one focused check for a high-priority uncertainty about data loss, billing or access. This requires fresh evidence in already selected files, a high ordinary reasoning effort on the same active login, a recent quota reading and room for both calls above the reserve. It sends the claim and related lines without repeating the whole question. An unresolved check leaves the first answer available. To limit a review to one call, include **single pass** in the question or set Max launches to one.
 
 For questions about Governor itself, the panel checks the installed version and running state. It can review its own packaged source when you ask about the installed copy or the workspace has no Governor checkout. It excludes unrelated workspace code even when the package cannot be read.
 
 ## Model performance
+
+Open **Review evidence** under a model to see cross-references, open questions, counterevidence and targeted check usage. Both calls share one goal. Missing usage stays unknown. After five comparable reviews with provider-confirmed model and effort, invalid citations or malformed responses can reduce a route score by up to three points. Model agreement and revisions never count as accuracy ratings.
 
 Expand **Model performance**. It opens on **Governor only** for the past 30 days. Choose today, 7 days, 30 days or all retained records and optionally filter by role or task. Recording starts with v3.0.
 
@@ -162,7 +178,7 @@ The planner checks that the provider CLI login matches the account selected in O
 
 The planner runs in a temporary directory outside the workspace. It passes the goal, stack, file names, available checks and excerpts enabled for the current mode through standard input. It restricts tool use, checks for a completed response and cleans up the temporary directory. **Cancel** stops the background request. Work already processed may still count toward usage.
 
-**Code sharing in Ask is on by default.** Turn off **Settings → Include relevant code and documents in Ask** to omit file contents. Ask can send up to seven files and 12,000 characters total, independently of the planning option. In a Git repository it samples tracked files. Governor filters hidden paths, symbolic links, generated files, common credential files and lines resembling secrets. Filtering is imperfect. Disable both sharing options for repositories with sharing restrictions.
+**Code sharing in Ask is on by default.** Turn off **Settings → Include relevant code and documents in Ask** to omit file contents. The first Ask review can send up to seven files and 12,000 excerpt characters total, independently of the planning option. A code review naming one file has an 8,000-character excerpt budget. An eligible Quality check can send one additional prompt of up to 3,600 characters, including at most 1,150 new characters from the same files. These character limits do not measure billed tokens. In a Git repository it samples tracked files. Governor filters hidden paths, symbolic links, generated files, common credential files and lines resembling secrets. Filtering is imperfect. Disable both sharing options for repositories with sharing restrictions.
 
 Governor keeps Ask replies and excerpts out of its saved plans and history. Provider and CLI retention policies and charges apply. **Implementation prompts remain in the Orca work chat and may be visible in local process arguments.** Keep secrets out of prompts.
 
@@ -170,7 +186,7 @@ Governor keeps Ask replies and excerpts out of its saved plans and history. Prov
 
 ## Development
 
-Orca loads the TypeScript worker and HTML panel directly. There are no third-party runtime dependencies. Use the matching Orca CLI and Node 22.18 or later. For the optional UI and type checks, install local development tools with `npm install --no-save --no-package-lock typescript@5.9 @types/node@22 jsdom@26`.
+Orca loads the TypeScript worker and HTML panel directly. The MIT-licensed Babel parser is bundled in [vendor/babel-parser](vendor/babel-parser/README.md). No package installation or language server is required at runtime. Use the matching Orca CLI and Node 22.18 or later. For the optional UI and type checks, install local development tools with `npm install --no-save --no-package-lock typescript@5.9 @types/node@22 jsdom@26`.
 
 ```sh
 orca plugin types .

@@ -271,11 +271,54 @@ window.createGovernorInsights = function ({ t, esc, request, errorText, analyze,
         : '')
     )
   }
+  function reviewStats(x) {
+    if (!x.reviews && !x.rechecks) return ''
+    const detailsText =
+      (x.reviews
+        ? line(t('코드 검토', 'Code reviews'), num(x.reviews)) +
+          line(
+            t('근거 대조 / 추가 확인', 'Cross-referenced / open'),
+            fraction(x.grounded, x.hypotheses)
+          ) +
+          line(t('반대 근거로 보류', 'Counterevidence'), num(x.countered)) +
+          (x.invalid || x.malformed
+            ? line(
+                t('제외한 제안 / 형식 오류', 'Omitted findings / malformed replies'),
+                fraction(x.invalid, x.malformed)
+              )
+            : '') +
+          (x.perGrounded
+            ? line(t('근거 대조 1건당 토큰', 'Tokens per cross-reference'), num(x.perGrounded))
+            : '')
+        : '') +
+      (x.rechecks
+        ? line(t('추가 검토', 'Targeted checks'), num(x.rechecks)) +
+          line(
+            t('추가 검토 토큰', 'Recheck tokens'),
+            num(x.recheckTokens) + ' · ' + covered(x.recheckKnown, x.rechecks)
+          ) +
+          line(t('추가 검토 소요 시간', 'Recheck time'), time(x.recheckMs))
+        : '') +
+      (x.checkedClaims
+        ? line(
+            t('판단 변경 / 재검토 완료', 'Revised / rechecked'),
+            fraction(x.reviewChanges, x.checkedClaims)
+          )
+        : '') +
+      hint(
+        t(
+          '인용과 호출 관계를 대조한 수치입니다. 정확도는 사용자 평가로 확인하세요.',
+          'These counts describe evidence checks. See user ratings for perceived accuracy.'
+        )
+      )
+    return details(t('코드 검토 근거', 'Review evidence'), detailsText)
+  }
   function stats(x) {
     return (
       tokenLine(x) +
       attribution(x) +
       retries(x) +
+      reviewStats(x) +
       line(t('호출당 평균 토큰', 'Mean tokens per measured call'), num(x.averageTokens)) +
       line(t('소요 시간 중앙값', 'Median time'), time(x.medianMs)) +
       (x.launches
@@ -284,8 +327,11 @@ window.createGovernorInsights = function ({ t, esc, request, errorText, analyze,
           line(t('재시도 통과', 'Successful retries'), fraction(x.recovered, x.retry)) +
           line(t('통과당 토큰', 'Tokens per pass'), num(x.perPass))
         : '') +
-      (x.calls > x.launches
-        ? line(t('응답 완료', 'Completed replies'), fraction(x.replies, x.calls - x.launches)) +
+      (x.calls > x.launches + (x.rechecks || 0)
+        ? line(
+            t('응답 완료', 'Completed replies'),
+            fraction(x.replies, x.calls - x.launches - (x.rechecks || 0))
+          ) +
           line(t('긍정 평가', 'Positive ratings'), fraction(x.positive, x.rated)) +
           (x.perReply ? line(t('응답당 토큰', 'Tokens per reply'), num(x.perReply)) : '') +
           (x.perPositive
@@ -378,7 +424,7 @@ window.createGovernorInsights = function ({ t, esc, request, errorText, analyze,
   function call(a) {
     const u = a.usage || {}
     const parts = [
-      display(a.stage),
+      a.verification ? t('추가 검토', 'Targeted check') : display(a.stage),
       a.step ? t(a.step + '단계', 'Step ' + a.step) : '',
       a.attempt > 1 ? t(a.attempt + '차', 'Attempt ' + a.attempt) : '',
       display(a.outcome)
@@ -429,8 +475,15 @@ window.createGovernorInsights = function ({ t, esc, request, errorText, analyze,
     if (a.observed != null)
       usage += line(t('관측한 한도 감소', 'Observed quota change'), num(a.observed) + '%p')
     const rated = a.stage === 'ask'
+    if (a.review)
+      usage += a.review.format
+        ? line(
+            t('근거 대조 / 추가 확인', 'Cross-referenced / open'),
+            fraction(a.review.grounded, a.review.hypotheses)
+          )
+        : hint(t('인용 형식 미확인', 'Citations could not be verified'))
     const feedback =
-      a.outcome === 'answered'
+      !a.verification && a.outcome === 'answered'
         ? '<div class="ig-vote" data-id="' +
           esc(a.id) +
           '">' +

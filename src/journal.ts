@@ -91,7 +91,11 @@ export class Journal {
           if (name) item.alias = name
           else delete item.alias
         }
-    } else if (row.outcome === 'answered' && [0, -1, 1].includes(input.vote as number)) {
+    } else if (
+      !row.verification &&
+      row.outcome === 'answered' &&
+      [0, -1, 1].includes(input.vote as number)
+    ) {
       if (input.vote === 0) delete row.feedback
       else row.feedback = input.vote as -1 | 1
     } else throw Error('RECORD_CHANGED')

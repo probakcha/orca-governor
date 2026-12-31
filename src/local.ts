@@ -7,7 +7,15 @@ import { homedir } from 'node:os'
 import { basename, delimiter, dirname, isAbsolute, join, relative, resolve, sep } from 'node:path'
 import { checkNames, object, list, str, safeFile } from './types.ts'
 import type { Source, Context, Check, Evidence, RecordValue, Lang, Route } from './types.ts'
-import { allowedPaths, directory, findProject, inventory, rankedFiles, scoped } from './project.ts'
+import {
+  allowedPaths,
+  checkCancelled,
+  directory,
+  findProject,
+  inventory,
+  rankedFiles,
+  scoped
+} from './project.ts'
 import { providersFrom } from './router.ts'
 
 const win = process.platform === 'win32'
@@ -197,12 +205,14 @@ export async function discover(s: Source) {
   ])
   return providersFrom(installed, models, account)
 }
-async function git(cwd: string, args: string[], avoid = cwd) {
+async function git(cwd: string, args: string[], avoid = cwd, signal?: AbortSignal) {
   const r = await runFile(
     binary('git', avoid),
     ['-c', 'core.fsmonitor=false', '-c', 'core.hooksPath=', '--no-pager', ...args],
     cwd,
-    5500
+    5500,
+    '',
+    signal
   )
   if (r.cut || r.code !== 0) throw new Error('GIT_UNAVAILABLE')
   return r.stdout
@@ -217,11 +227,12 @@ export function dirtyPaths(s: string) {
     )
   ].slice(0, 250)
 }
-async function dirty(path: string, avoid: string) {
+async function dirty(path: string, avoid: string, signal?: AbortSignal) {
   const status = await git(
     path,
     ['status', '--porcelain=v1', '--no-renames', '-z', '--untracked-files=all'],
-    avoid
+    avoid,
+    signal
   )
   const paths = dirtyPaths(status)
   // A private or unrepresentable path must trigger review without disclosing its name.
@@ -315,9 +326,11 @@ export async function contextFor(
   others: Source[],
   concurrent: number,
   goal = '',
-  readOnly = false
+  readOnly = false,
+  signal?: AbortSignal
 ): Promise<Context> {
-  const { root, choices, governor } = await findProject(s.path, goal)
+  const { root, choices, governor } = await findProject(s.path, goal, signal)
+  checkCancelled(signal)
   const ctx: Context = {
     ...(root ? { root } : {}),
     ...(governor ? { governorVersion: governor } : {}),
@@ -334,42 +347,48 @@ export async function contextFor(
   }
   if (choices) return { ...ctx, choices }
   const path = await directory(s.path, root)
-  const gitRoot = await git(path, ['rev-parse', '--show-toplevel'], s.path)
+  const gitRoot = await git(path, ['rev-parse', '--show-toplevel'], s.path, signal)
     .then((t) => t.trim())
     .catch(() => '')
+  checkCancelled(signal)
   ctx.git = !!gitRoot && !relative(path, gitRoot)
   const dotGit = await lstat(join(path, '.git')).catch(() => null)
   if (!ctx.git && dotGit) ctx.incomplete = true
   let tracked: string[] | undefined
   if (gitRoot) {
-    tracked = await git(path, ['ls-files', '-z', '--', '.'], s.path)
+    tracked = await git(path, ['ls-files', '-z', '--', '.'], s.path, signal)
       .then((text) => text.split('\0').filter(Boolean))
       .catch(() => {
         ctx.incomplete = true
         return []
       })
   } else if (dotGit) tracked = []
-  const project = await inventory(path, tracked)
+  checkCancelled(signal)
+  const project = await inventory(path, tracked, signal)
+  checkCancelled(signal)
   ctx.stack = project.stack
   const hints = project.hints.map((p) => scoped(root, p))
+  const limit = readOnly ? 32 : 16
   const paths = goal
-    ? rankedFiles(project.paths, goal, !!governor)
-        .slice(0, 48)
+    ? rankedFiles(project.paths, goal, !!governor, readOnly)
         .map((p) => scoped(root, p))
+        .filter((p) => !hints.includes(p))
     : []
-  const allowed = new Set(await allowedPaths(s.path, [...new Set([...hints, ...paths])]))
+  // Stop at the permitted count, not an arbitrary prefix of the ranking.
+  const allowed = new Set(await allowedPaths(s.path, [...hints, ...paths], hints.length + limit, signal))
   ctx.hints = hints.filter((p) => allowed.has(p))
-  ctx.paths = paths.filter((p) => allowed.has(p)).slice(0, readOnly ? 32 : 16)
+  ctx.paths = paths.filter((p) => allowed.has(p)).slice(0, limit)
   discoverChecks(s.path, path, project, ctx)
   if (ctx.git && !readOnly) {
     const otherPaths = others.filter(
       (x) => s.project && s.project === x.project && x.id !== s.id && x.path !== s.path
     )
-    ctx.revision = await git(path, ['rev-parse', '--verify', 'HEAD'], s.path)
+    ctx.revision = await git(path, ['rev-parse', '--verify', 'HEAD'], s.path, signal)
       .then((t) => t.trim())
       .catch(() => '')
     try {
-      const current = await dirty(path, s.path)
+      const current = await dirty(path, s.path, signal)
+      checkCancelled(signal)
       ctx.dirty = current.paths.map((p) => scoped(root, p))
       const stamps = await Promise.all(
         current.paths.map(async (name) => {
@@ -378,7 +397,7 @@ export async function contextFor(
         })
       )
       const branch = root
-        ? await git(path, ['symbolic-ref', '--short', '-q', 'HEAD'], s.path).catch(() => '')
+        ? await git(path, ['symbolic-ref', '--short', '-q', 'HEAD'], s.path, signal).catch(() => '')
         : ''
       ctx.dirtyStamp = createHash('sha256')
         .update(current.statusHash)
@@ -389,7 +408,7 @@ export async function contextFor(
       const peer = await Promise.all(
         otherPaths.slice(0, 9).map(async (a) => {
           try {
-            const info = await dirty(await directory(a.path, root), a.path)
+            const info = await dirty(await directory(a.path, root, signal), a.path, signal)
             if (info.large) ctx.incomplete = true
             return info.paths.map((p) => scoped(root, p))
           } catch {
@@ -403,6 +422,7 @@ export async function contextFor(
       ctx.incomplete = true
     }
   }
+  checkCancelled(signal)
   return ctx
 }
 export function canReadLocal(w: RecordValue): boolean {

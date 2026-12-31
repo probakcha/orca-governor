@@ -37,11 +37,16 @@ export const scoped = (root: string, item: string) => (root ? root + '/' + item 
 
 // Walk only real directories under the selected workspace. Recheck before opening
 // a file or executing a previously selected check, since the tree may have changed.
-export async function directory(base: string, sub = '') {
+export function checkCancelled(signal?: AbortSignal) {
+  if (signal?.aborted) throw Error('ABORTED')
+}
+export async function directory(base: string, sub = '', signal?: AbortSignal) {
+  checkCancelled(signal)
   if (!sub) return base
   if (!eligiblePath(sub)) throw Error('CHANGED')
   let dir = base
   for (const name of sub.split('/')) {
+    checkCancelled(signal)
     dir = join(dir, name)
     if (!(await lstat(dir)).isDirectory()) throw Error('CHANGED')
   }
@@ -50,9 +55,11 @@ export async function directory(base: string, sub = '') {
   return dir
 }
 
-async function smallFile(dir: string, name: string, max: number) {
+async function smallFile(dir: string, name: string, max: number, signal?: AbortSignal) {
+  checkCancelled(signal)
   const path = join(dir, name)
   const stat = await lstat(path)
+  checkCancelled(signal)
   if (!stat.isFile() || stat.nlink !== 1 || stat.size > max || stat.size < 1) return ''
   const handle = await open(
     path,
@@ -60,6 +67,7 @@ async function smallFile(dir: string, name: string, max: number) {
   )
   try {
     const after = await handle.stat()
+    checkCancelled(signal)
     if (
       !after.isFile() ||
       after.nlink !== 1 ||
@@ -69,21 +77,32 @@ async function smallFile(dir: string, name: string, max: number) {
     )
       return ''
     const bytes = Buffer.alloc(after.size)
-    const read = await handle.read(bytes, 0, bytes.length, 0)
-    if (read.bytesRead !== bytes.length || bytes.includes(0)) return ''
+    // Keep the original size ceiling even if the file grows while reading.
+    for (let offset = 0; offset < bytes.length; ) {
+      checkCancelled(signal)
+      const read = await handle.read(bytes, offset, Math.min(32768, bytes.length - offset), offset)
+      checkCancelled(signal)
+      if (!read.bytesRead) return ''
+      offset += read.bytesRead
+    }
+    if (bytes.includes(0)) return ''
     return new TextDecoder('utf-8', { fatal: true }).decode(bytes)
   } finally {
     await handle.close()
   }
 }
-export async function projectFile(base: string, path: string, max = 160000) {
+export async function projectFile(base: string, path: string, max = 160000, signal?: AbortSignal) {
+  checkCancelled(signal)
   if (!eligiblePath(path)) return ''
   try {
     const parts = path.split('/')
     const filename = parts.pop()!
-    const parent = await directory(base, parts.join('/'))
-    return await smallFile(parent, filename, max)
+    const parent = await directory(base, parts.join('/'), signal)
+    const result = await smallFile(parent, filename, max, signal)
+    checkCancelled(signal)
+    return result
   } catch {
+    checkCancelled(signal)
     return ''
   }
 }
@@ -112,12 +131,14 @@ async function ignoreHere(
   dir: string,
   names: Set<string>,
   inherited: Ignore,
-  root: string
+  root: string,
+  signal?: AbortSignal
 ): Promise<Ignore> {
   const rules: string[] = []
   for (const name of ['.gitignore', '.ignore', '.aiignore', '.cursorignore']) {
     if (!names.has(name)) continue
-    const raw = await smallFile(dir, name, 64000).catch(() => '')
+    const raw = await smallFile(dir, name, 64000, signal).catch(() => '')
+    checkCancelled(signal)
     if (!raw && (await lstat(join(dir, name)).catch(() => null))?.size !== 0) return () => true
     for (const entry of raw.split(/\r?\n/)) {
       const pattern = entry.trim().replace(/^\/|\/$/g, '')
@@ -144,11 +165,13 @@ const sourceFile = (p: string) =>
 const codeDirs =
   /^(?:src|app|lib|server|web|components|packages|apps|projects|client|api|ui|panel|tests?|docs)$/i
 type Entry = { path: string; depth: number; ignored: Ignore }
-async function entries(base: string, item: Entry) {
-  const dir = await directory(base, item.path)
+async function entries(base: string, item: Entry, signal?: AbortSignal) {
+  const dir = await directory(base, item.path, signal)
   const files = await readdir(dir, { withFileTypes: true })
   const names = new Set(files.map((e) => e.name))
-  const ignored = await ignoreHere(dir, names, item.ignored, item.path)
+  checkCancelled(signal)
+  const ignored = await ignoreHere(dir, names, item.ignored, item.path, signal)
+  checkCancelled(signal)
   const children: Entry[] = []
   const plain: string[] = []
   for (const f of files.slice(0, 5000)) {
@@ -168,14 +191,15 @@ async function entries(base: string, item: Entry) {
 }
 const first = (): Entry => ({ path: '', depth: 0, ignored: () => false })
 export type Project = { root: string; choices?: string[]; governor?: string }
-export async function findProject(base: string, goal: string): Promise<Project> {
+export async function findProject(base: string, goal: string, signal?: AbortSignal): Promise<Project> {
   const self = governorQuestion(goal)
   const q = [first()]
   const hits: Project[] = []
   const weak: Project[] = []
   for (let i = 0; i < q.length && i < 64; i++) {
     const item = q[i]
-    const found = await entries(base, item).catch(() => null)
+    const found = await entries(base, item, signal).catch(() => null)
+    checkCancelled(signal)
     if (!found) {
       if (!item.path) throw Error('NOT_PROJECT')
       continue
@@ -231,33 +255,46 @@ export async function findProject(base: string, goal: string): Promise<Project> 
 
 // Check ignore rules from the workspace down, including tracked files. Cache
 // directory lookups for this request only so a new rule takes effect at once.
-export async function allowedPaths(base: string, paths: string[]) {
+export async function allowedPaths(
+  base: string,
+  paths: string[],
+  limit = Infinity,
+  signal?: AbortSignal
+) {
+  checkCancelled(signal)
   const rules = new Map<string, Promise<Ignore>>()
   const read = (root: string): Promise<Ignore> => {
     const hit = rules.get(root)
     if (hit) return hit
     const result = (async () => {
-      const dir = await directory(base, root)
-      const names = new Set(await readdir(dir))
       const parent = root.split('/').slice(0, -1).join('/')
       const inherited: Ignore = root ? await read(parent) : () => false
       if (root && inherited(root)) return () => true
-      return ignoreHere(dir, names, inherited, root)
+      const dir = await directory(base, root, signal)
+      const names = new Set(await readdir(dir))
+      checkCancelled(signal)
+      return ignoreHere(dir, names, inherited, root, signal)
     })().catch(() => () => true)
     rules.set(root, result)
     return result
   }
   const safe: string[] = []
   for (const p of paths) {
+    checkCancelled(signal)
+    if (safe.length >= limit) break
     if (!eligiblePath(p)) continue
     const ignored = await read(p.split('/').slice(0, -1).join('/'))
-    if (!ignored(p)) safe.push(p)
+    checkCancelled(signal)
+    if (ignored(p)) continue
+    const file = await lstat(join(base, p)).catch(() => null)
+    checkCancelled(signal)
+    if (file?.isFile() && file.nlink === 1 && file.size > 0 && file.size <= 160000) safe.push(p)
   }
   return safe
 }
 
-export async function inventory(dir: string, tracked?: string[]) {
-  const entry = await entries(dir, first())
+export async function inventory(dir: string, tracked?: string[], signal?: AbortSignal) {
+  const entry = await entries(dir, first(), signal)
   const { names } = entry
   const stack = [
     ...new Set(
@@ -283,7 +320,8 @@ export async function inventory(dir: string, tracked?: string[]) {
     const q = entry.children.slice(0, 96)
     for (let i = 0; i < q.length && paths.length < 2500; i++) {
       const d = q[i]
-      const scan = await entries(dir, d).catch(() => null)
+      const scan = await entries(dir, d, signal).catch(() => null)
+      checkCancelled(signal)
       if (!scan || scan.git || [...scan.names].some((n) => Object.hasOwn(markers, n))) continue
       for (const n of scan.names) if (sourceFile(n)) paths.push(scoped(d.path, n))
       if (d.depth < 5) q.push(...scan.children.slice(0, 96 - q.length))
@@ -331,7 +369,7 @@ export function terms(goal: string) {
     ])
   ].slice(0, 36)
 }
-export function rankedFiles(paths: string[], goal: string, self = false) {
+export function rankedFiles(paths: string[], goal: string, self = false, review = false) {
   const words = terms(goal)
   const lower = goal.toLowerCase()
   const score = (p: string) => {
@@ -352,8 +390,23 @@ export function rankedFiles(paths: string[], goal: string, self = false) {
     if (name === 'readme.ko.md' && /[가-힣]/.test(goal)) n += 4
     return n
   }
-  return [...new Set(paths)]
+  const ranked = [...new Set(paths)]
     .map((p) => ({ p, n: score(p) }))
     .sort((a, b) => b.n - a.n || a.p.length - b.p.length || a.p.localeCompare(b.p))
     .map(({ p }) => p)
+  if (!review) return ranked
+  // Let matching tests compete even when a large project has many more
+  // high-ranking source files than the local read budget.
+  const isTest = (p: string) => /(?:^|\/)(?:tests?\/|[^/]*\.(?:test|spec)\.)/i.test(p)
+  const stems = ranked
+    .filter((p) => !isTest(p))
+    .slice(0, 12)
+    .map((p) => basename(p).split('.')[0])
+  const tests = ranked
+    .filter(isTest)
+    .map((p) => ({ p, index: stems.indexOf(basename(p).split('.')[0]) }))
+    .filter((t) => t.index >= 0)
+    .sort((a, b) => a.index - b.index)
+    .slice(0, 3)
+  return [...new Set([...ranked.slice(0, 12), ...tests.map((t) => t.p), ...ranked.slice(12)])]
 }

@@ -1,6 +1,7 @@
 import { createHash } from 'node:crypto'
 import { active, object, safeId, safeModel, str, knownEffort } from './types.ts'
 import type { Kind, Mode, Route, Run } from './types.ts'
+import type { ReviewStats } from './findings.ts'
 import type { Usage } from './meter.ts'
 
 export type Stage = Mode | 'execute' | 'insight'
@@ -35,6 +36,8 @@ export type Activity = {
   rerouted?: Route['rerouted']
   outcome: Outcome
   usage?: Usage
+  review?: ReviewStats
+  verification?: boolean
   feedback?: 1 | -1
   step?: number
   attempt?: number
@@ -116,6 +119,27 @@ export function who(route: Route) {
 }
 
 const uuid = /^[0-9a-f]{8}-(?:[0-9a-f]{4}-){3}[0-9a-f]{12}$/i
+function reviewSummary(input: unknown): ReviewStats | undefined {
+  const r = object(input)
+  const { proposed, grounded, hypotheses, invalid, countered } = r
+  if (
+    ![proposed, grounded, hypotheses, invalid, countered].every(
+      (v) => Number.isInteger(v) && Number(v) >= 0 && Number(v) <= 3
+    ) ||
+    proposed !== Number(grounded) + Number(hypotheses) + Number(invalid) + Number(countered)
+  )
+    return
+  return {
+    proposed: Number(proposed),
+    grounded: Number(grounded),
+    hypotheses: Number(hypotheses),
+    invalid: Number(invalid),
+    countered: Number(countered),
+    format: r.format === true,
+    rechecked: r.rechecked === true,
+    changed: r.changed === true
+  }
+}
 export function readLedger(value: unknown): Ledger {
   const v = object(value)
   if (!Array.isArray(v.rows)) return { rows: [] }
@@ -146,7 +170,22 @@ export function readLedger(value: unknown): Ledger {
     seen.add(a.id)
     return true
   })
-  return { rows, trimmed: v.trimmed === true }
+  return {
+    rows: rows.map((r) => {
+      if (!r.review && !r.verification) return r
+      const next = { ...r }
+      if (next.stage === 'ask' && next.verification === true && next.id !== next.goal) {
+        delete next.feedback
+        delete next.review
+      } else {
+        delete next.verification
+        if (next.stage === 'ask') next.review = reviewSummary(next.review)
+        else delete next.review
+      }
+      return next
+    }),
+    trimmed: v.trimmed === true
+  }
 }
 
 export const ledgerKey = (workspace: string) => 'insights.1.' + workspace

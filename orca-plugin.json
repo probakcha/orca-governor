@@ -2,8 +2,8 @@
   "manifestVersion": 2,
   "id": "governor",
   "name": "Governor",
-  "version": "4.0.0",
-  "description": "Turn a goal into a checked plan, choose models and accounts, adapt after verification, and compare token use. Optional Ultra and Persistent modes. English / 한국어.",
+  "version": "5.0.0",
+  "description": "Describe your goal. Governor routes models, checks code review evidence locally and tracks usage. Ultra or Persistent selects Quality. English / 한국어.",
   "author": {
     "name": "probakcha",
     "url": "https://github.com/probakcha"
@@ -27,24 +27,24 @@
       "caption": "목표를 입력하면 모델과 추론 수준, 검증 항목을 제안합니다."
     },
     {
-      "path": "assets/insights-en.png",
-      "alt": "Sample model results beside a session with two reasoning levels.",
-      "caption": "See which models and reasoning levels were recorded, with usage for each setting."
+      "path": "assets/review-en.png",
+      "alt": "Sample order export review with evidence and open questions.",
+      "caption": "See reviewed lines, possible issues and the number of model calls."
     },
     {
-      "path": "assets/insights-ko.png",
-      "alt": "모델별 성과와 한 세션에서 사용한 두 가지 추론 수준의 예시 화면.",
-      "caption": "세션에 기록된 모델과 추론 수준, 설정별 토큰 사용량을 확인하세요."
+      "path": "assets/review-ko.png",
+      "alt": "주문 내보내기 코드 검토에서 근거를 대조한 항목과 추가 확인이 필요한 항목의 예시.",
+      "caption": "판단의 근거와 검토 범위, AI 호출 횟수를 확인하세요."
     },
     {
       "path": "assets/accounts-en.png",
       "alt": "Sample account quotas and separate Codex Ultra and Persistent settings.",
-      "caption": "Allow Ultra for delegation, Persistent for extended work, or both. Each starts off."
+      "caption": "Allow delegation or extended work separately. Either option selects Quality."
     },
     {
       "path": "assets/accounts-ko.png",
       "alt": "예시 계정의 잔여량과 Ultra 및 Persistent 개별 설정 화면.",
-      "caption": "Ultra와 Persistent를 따로 허용하거나 하나로 고정하세요. 기본은 둘 다 꺼짐입니다."
+      "caption": "Ultra 또는 Persistent를 켜면 품질 우선으로 전환됩니다. 기본은 둘 다 꺼짐입니다."
     }
   ],
   "engines": {

@@ -317,6 +317,13 @@ export function permitsEffort(p: Preferences, value: string) {
   if (value === 'persistent') return p.allowPersistent === true
   return value === '' || standardEfforts.includes(value)
 }
+// Treat either explicit execution permission as a quality preference, even
+// for v4 settings and callers that passed a policy directly to the router.
+export function effectiveStrategy(
+  p: Pick<Preferences, 'strategy' | 'allowUltra' | 'allowPersistent'>
+): Policy {
+  return p.allowUltra === true || p.allowPersistent === true ? 'quality' : p.strategy
+}
 export function preferences(input: unknown): Preferences {
   const d = object(input)
   const clamp = (x: unknown, min: number, max: number, base: number) =>
@@ -324,7 +331,11 @@ export function preferences(input: unknown): Preferences {
   const agent = str(d.agent, 64),
     model = str(d.model, 190)
   return {
-    strategy: d.strategy === 'economy' || d.strategy === 'quality' ? d.strategy : 'balanced',
+    strategy: effectiveStrategy({
+      strategy: d.strategy === 'economy' || d.strategy === 'quality' ? d.strategy : 'balanced',
+      allowUltra: d.allowUltra === true,
+      allowPersistent: d.allowPersistent === true
+    }),
     planner: ['auto', 'local', 'codex', 'claude', 'antigravity'].includes(String(d.planner))
       ? (d.planner as Planner)
       : 'auto',

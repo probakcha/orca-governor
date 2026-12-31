@@ -1,6 +1,6 @@
 import type { Experience } from './insights.ts'
 import { randomUUID } from 'node:crypto'
-import { active, object, list, str, say } from './types.ts'
+import { effectiveStrategy, active, object, list, str, say } from './types.ts'
 import type { Context, Preview, Book, Run, Phase, Evidence, Provider, Route, Source } from './types.ts'
 import { adjustPlan, changedRoute } from './adapt.ts'
 import { contradictions, forbidsDelegation, forbidsPersistent } from './intent.ts'
@@ -12,7 +12,7 @@ import type { Checkpoint } from './types.ts'
 
 export type Port = {
   experience?: Experience
-  context: (s: Source, goal: string, readOnly?: boolean) => Promise<Context>
+  context: (s: Source, goal: string, readOnly?: boolean, signal?: AbortSignal) => Promise<Context>
   providers: (s: Source) => Promise<Provider[]>
   call: (s: Source, args: string[]) => Promise<unknown>
   verify: (s: Source, c: Context, p: Preview) => Promise<Evidence[]>
@@ -252,6 +252,7 @@ export async function start(port: Port, s: Source, b: Book, key: string, reviewe
   const p = b.preview
   if (!p || !key || p.key !== key || p.workspace !== s.id || Date.now() - p.created > 60 * 60_000)
     throw new Error('STALE_PLAN')
+  if (p.policy.strategy !== effectiveStrategy(p.policy)) throw Error('STALE_PLAN')
   if (p.mode === 'ask' || p.mode === 'enhance' || p.plan.question || p.blocks.length)
     throw new Error('PLAN_BLOCKED')
   if (!reviewed && (p.mode !== 'auto' || p.reviews.length)) throw new Error('REVIEW_REQUIRED')

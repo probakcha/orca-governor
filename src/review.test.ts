@@ -110,7 +110,7 @@ test('the original Ask request finds the nested Governor checkout and uses real,
       JSON.stringify([c, p, reviewTrace(r.review)]),
       /fixtureWorker|사내 문서 예시|possibleRelatedFiles/
     )
-    assert.equal(p.plan.answer, '실행 중입니다. \n확인한 파일')
+    assert.match(p.plan.answer, /^추가 확인 필요.*\n실행 중입니다\. \n확인한 파일$/)
     const normal = advisorPrompt('plan', goal, c, 'ko', 2, r.review)
     assert.doesNotMatch(normal, /fixtureWorker|사내 문서 예시/)
     const prompt = taskPrompt({ preview: p, index: 0, baseline: [], results: [] } as unknown as Run)

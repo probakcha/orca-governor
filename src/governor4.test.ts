@@ -153,7 +153,7 @@ test('Independent permissions allow either or both, ordinary tasks and prohibiti
     '로그인 로직과 인증을 여러 모듈에서 변경'
   ])
     assert.ok(!specialEffort(route(text, both)!.effort), text)
-  assert.ok(!specialEffort(route(goal, { ...both, strategy: 'economy' })!.effort))
+  assert.equal(route(goal, { ...both, strategy: 'economy' })!.effort, 'ultra')
   assert.equal(route(goal, { ...both, effort: 'ultra', agent: 'claude' }), null)
   assert.equal(route('No subagents. Refactor across modules.', { ...ultra, effort: 'ultra' }), null)
   assert.equal(route('Avoid persistent mode.', { ...long, effort: 'persistent' }), null)
@@ -188,7 +188,8 @@ for (const effort of ['ultra', 'persistent']) {
         '--effort',
         effort
       ])
-      assert.equal(plannerRoute(input(goal, options))?.effort, 'high')
+      assert.equal(plannerRoute(input(goal, options))?.effort, 'xhigh')
+      assert.equal(plannerRoute(input(goal, options))?.effort, plannerRoute(input(goal, {strategy:'quality'}))?.effort)
       assert.equal(canPlan(chosen, [provider()], preferences(options)), false)
       assert.throws(() => backgroundRequest(chosen, 'draft'), /ACCOUNT_UNAVAILABLE/)
       const i = input(goal, options)

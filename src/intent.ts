@@ -1,5 +1,5 @@
 import type { Lang, Plan, Preferences } from './types.ts'
-import { say } from './types.ts'
+import { effectiveStrategy, say } from './types.ts'
 
 // Ignore only an explicit prohibition of the particular operation. Keep the
 // original goal in every prompt. This is for classifying work, never consent.
@@ -9,8 +9,12 @@ const noEn =
   /\b(?:do not|don't|never|without|no)\s+(?:(?:touch|modify|change|edit)\s+(?:the\s+)?(?:login|payment|auth(?:entication)?)\s+(?:flow|code|logic)|(?:deploy(?:ing|ment)?|push(?:ing)?|publish(?:ing)?|committ?ing|commit|delegat(?:e|ing)|delet(?:e|ing)|reset(?:ting)?)(?:\s+to\s+production)?)\b/gi
 export const requestedWork = (s: string) => s.replace(noKo, ' ').replace(noEn, ' ').trim()
 const prohibits = (s: string, re: RegExp) => re.test(s) && !re.test(requestedWork(s))
+export const isReview = (goal: string) =>
+  /코드\s*분석|리뷰|검토|점검|개선|보완|문제점|결함|버그|오류.{0,10}(?:찾|분석|확인)|\b(?:review|audit|inspect|issues?|bugs?|defects?|improvements?|improve|find problems|code analysis)\b/i.test(
+    goal
+  )
 export function advancedChoice(goal: string, p: Preferences, depth: number, risk: boolean) {
-  if (risk || p.strategy === 'economy') return ''
+  if (risk || effectiveStrategy(p) === 'economy') return ''
   const work = requestedWork(goal)
   if (
     p.allowPersistent &&

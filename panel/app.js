@@ -269,10 +269,15 @@ function renderBase() {
         : assistant +
           ' · ' +
           (policy.askCode
-            ? t(
-                '관련 코드와 문서 일부를 백그라운드에서 읽기 전용으로 검토합니다.',
-                'Reviews relevant excerpts in the background with read-only instructions.'
-              )
+            ? policy.strategy === 'quality' && policy.limit >= 2
+              ? t(
+                  '읽기 전용 검토 · 영향이 큰 쟁점은 새 근거가 있을 때만 한 번 더 확인합니다.',
+                  'Read-only review. One extra check only for a high-impact issue with new evidence.'
+                )
+              : t(
+                  '관련 코드와 문서 일부를 백그라운드에서 읽기 전용으로 검토합니다.',
+                  'Reviews relevant excerpts in the background with read-only instructions.'
+                )
             : t(
                 '파일 내용은 제외하고 백그라운드에서 질문합니다.',
                 'Asks in the background without file contents.'
@@ -337,10 +342,22 @@ function plannerOptions() {
   return [['auto', t('Orca 자동 선택', 'Orca Auto')], ['local', t('로컬 규칙', 'Local rules')], ...rows]
 }
 
+// Keep the user's last manual priority across reloads, including v4 settings.
+function applyPriority() {
+  if (policy.allowUltra || policy.allowPersistent) {
+    if (!['balanced', 'economy', 'quality'].includes(policy.priorStrategy))
+      policy.priorStrategy = policy.strategy
+    policy.strategy = 'quality'
+  } else if (policy.priorStrategy) {
+    if (['balanced', 'economy', 'quality'].includes(policy.priorStrategy))
+      policy.strategy = policy.priorStrategy
+    delete policy.priorStrategy
+  }
+}
 function renderSettings() {
   if (!snapshot) return
   const sel = (key, label, values, full = false) =>
-    `<label class="${full ? 'full' : ''}">${esc(label)}<select data-setting="${key}">${values.map(([id, text]) => `<option value="${esc(id)}" ${policy[key] === id ? 'selected' : ''}>${esc(text)}</option>`).join('')}</select></label>`
+    `<label class="${full ? 'full' : ''}">${esc(label)}<select data-setting="${key}"${key === 'strategy' && (policy.allowUltra || policy.allowPersistent) ? ' disabled data-unavailable' : ''}>${values.map(([id, text]) => `<option value="${esc(id)}" ${policy[key] === id ? 'selected' : ''}>${esc(text)}</option>`).join('')}</select></label>`
   const automatic = ['', t('자동', 'Auto')]
   const provider = snapshot.providers.find((a) => a.id === policy.agent)
   const model = provider?.models.find((m) => m.id === policy.model)
@@ -417,8 +434,8 @@ function renderSettings() {
     extra('persistent', 'allowPersistent', t('장시간 작업 지속', 'Keep working on longer tasks')) +
     '<p class="muted note">' +
     t(
-      '각각 자동 선택을 허용합니다. 추론 수준에서 하나로 고정할 수 있습니다. 사용량이 늘 수 있어요.',
-      'Allow either for automatic routing or pin one under reasoning effort. Usage can increase.'
+      '하나라도 켜면 품질 우선입니다. 둘 다 끄면 이전 우선순위로 돌아갑니다. 사용량이 늘 수 있어요.',
+      'Either option sets Quality. Turn both off to restore your previous preference. Usage can increase.'
     ) +
     '</p>' +
     (advanced ? effortControl : '') +
@@ -1288,14 +1305,55 @@ function reviewDetails(p, trace) {
   ]
   const note =
     helpers && !checked ? t('파일 본문이 포함되지 않았습니다.', 'No file contents included.') : ''
+  const counts = trace.stats
+  const scope =
+    counts && helpers
+      ? [
+          t('로컬 검토 ' + trace.analyzed + '개', trace.analyzed + ' files reviewed locally'),
+          t('전달 ' + checked + '개', checked + ' sent'),
+          t('AI ' + (trace.recheck ? 2 : 1) + '회', trace.recheck ? '2 calls' : '1 call')
+        ].join(' · ')
+      : ''
+  const summary =
+    counts && counts.format
+      ? [
+          t('근거 대조 ' + counts.grounded + '건', counts.grounded + ' cross-referenced'),
+          t('추가 확인 ' + counts.hypotheses + '건', counts.hypotheses + ' open'),
+          counts.countered
+            ? t('반대 근거 ' + counts.countered + '건', counts.countered + ' countered')
+            : '',
+          counts.invalid ? t('인용·형식 오류 ' + counts.invalid + '건', counts.invalid + ' invalid') : ''
+        ]
+          .filter(Boolean)
+          .join(' · ')
+      : ''
+  const recheck = trace.recheck
+    ? [
+        counts?.rechecked
+          ? t('추가 검토 완료', 'Recheck completed')
+          : t('추가 검토 미확인 · 첫 답변 유지', 'Recheck unresolved · kept the first answer'),
+        trace.recheck.model,
+        trace.recheck.effort,
+        trace.recheck.range
+      ]
+        .filter(Boolean)
+        .join(' · ')
+    : ''
   return fold(
-    caption + (helpers ? ' · ' + helpers : ''),
+    scope || caption + (helpers ? ' · ' + helpers : ''),
     (p.plan.plannerRoute ? drawRoute(p.plan.plannerRoute, p.plan.background) : '') +
       '<p class="muted note">' +
       esc(metadata) +
       '</p>' +
       (status ? '<p>' + esc(status) + '</p>' : '') +
+      (summary ? '<p>' + esc(summary) + '</p>' : '') +
+      (trace.parsed
+        ? '<p class="muted note">' +
+          esc(t('JS·TS 구문 분석 ' + trace.parsed + '개', trace.parsed + ' JS/TS files parsed')) +
+          '</p>'
+        : '') +
       (checked ? items(trace.files) : '<p>' + esc(note) + '</p>') +
+      (recheck ? '<p class="muted note">' + esc(recheck) + '</p>' : '') +
       (tools.length
         ? '<p class="muted note">' +
           t('발견한 검사 · 실행하지 않음', 'Detected checks · not run') +
@@ -1348,6 +1406,7 @@ async function refresh(fresh = false) {
       const prefs = await bridge.storage.get('prefs.' + s.workspace.id)
       if (id !== epoch) return
       policy = { ...defaults, ...prefs }
+      applyPriority()
     }
     s.groups ||= emptyGroups()
     if (s.workspace.contextId) workspaceEventId = s.workspace.contextId
@@ -1589,6 +1648,7 @@ async function exportFile(r) {
 }
 
 async function savePolicy() {
+  applyPriority()
   await bridge.storage.set('prefs.' + snapshot.workspace.id, policy)
   renderBase()
 }
@@ -1781,7 +1841,7 @@ $('settings').onchange = (e) =>
 bridge.plugin.on('governor.planner', (event) => {
   if (!controller || controller.signal.aborted || event.workspace !== snapshot?.workspace.id) return
   $('busy').querySelector('span').textContent = [
-    t('계획 도우미', 'Planner'),
+    event.checking ? t('추가 근거 확인 중', 'Checking new evidence') : t('계획 도우미', 'Planner'),
     event.name,
     event.model,
     event.effort

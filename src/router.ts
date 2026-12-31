@@ -1,6 +1,12 @@
 import type { Availability } from './availability.ts'
-import { requestedWork, advancedChoice, forbidsDelegation, forbidsPersistent } from './intent.ts'
-import { standardEfforts, specialEffort, permitsEffort } from './types.ts'
+import {
+  isReview,
+  requestedWork,
+  advancedChoice,
+  forbidsDelegation,
+  forbidsPersistent
+} from './intent.ts'
+import { effectiveStrategy, standardEfforts, specialEffort, permitsEffort } from './types.ts'
 import { adjustment, roleFor } from './insights.ts'
 import type { Experience } from './insights.ts'
 import { object, list, str, safeId, safeModel, say } from './types.ts'
@@ -175,7 +181,8 @@ export type RouteInput = {
   affinity?: Route
 }
 export function routeFor(x: RouteInput): Route | null {
-  const { lang, policy: p, kind } = x
+  const { lang, kind } = x
+  const p = { ...x.policy, strategy: effectiveStrategy(x.policy) }
   const choices: { score: number; route: Route }[] = []
   let raw = complexity(kind, x.goal, x.risk)
   if (x.planning && raw === 2) {
@@ -235,6 +242,7 @@ export function routeFor(x: RouteInput): Route | null {
         x.experience || [],
         {
           role: x.planning ? roleFor(x.planning) : 'execute',
+          review: x.planning === 'ask' && p.askCode === true && isReview(x.goal),
           kind,
           depth: raw,
           agent: a.id,
@@ -318,13 +326,15 @@ export function routeFor(x: RouteInput): Route | null {
         ? say(lang, '검증 실패 후 재선택', 'Re-routed after a failed check')
         : x.risk
           ? say(lang, '영향이 큰 변경', 'High-impact change')
-          : target < 2
-            ? say(lang, '작은 작업에 맞춘 가벼운 추론', 'Light reasoning for a small task')
-            : target >= 3
-              ? say(lang, '복잡한 변경과 진단', 'Complex change or diagnosis')
-              : x.planning
-                ? say(lang, '요청 난이도와 사용량의 균형', 'Balanced depth and quota')
-                : say(lang, '구현 범위와 사용량의 균형', 'Balanced implementation depth')
+          : p.strategy === 'quality'
+            ? say(lang, '품질 우선', 'Quality first')
+            : target < 2
+              ? say(lang, '작은 작업에 맞춘 가벼운 추론', 'Light reasoning for a small task')
+              : target >= 3
+                ? say(lang, '복잡한 변경과 진단', 'Complex change or diagnosis')
+                : x.planning
+                  ? say(lang, '요청 난이도와 사용량의 균형', 'Balanced depth and quota')
+                  : say(lang, '구현 범위와 사용량의 균형', 'Balanced implementation depth')
       choices.push({
         score,
         route: {
@@ -408,6 +418,7 @@ export function metricKey(kind: Kind, agent: string, model: string, effort: stri
 export function planningPolicy(p: Preferences): Preferences {
   return {
     ...p,
+    strategy: effectiveStrategy(p),
     agent: p.planner === 'auto' || p.planner === 'local' ? '' : p.planner,
     model: '',
     effort: '',
@@ -429,6 +440,69 @@ export function plannerRoute(
     policy: planningPolicy(x.policy),
     planning: x.mode
   })
+}
+
+// A recheck may spend once on a high standard effort, within the originally
+// selected account. It cannot switch logins or delegate to an execution mode.
+export function recheckRoute(
+  first: Route,
+  providers: Provider[],
+  p: Preferences,
+  lang: Lang,
+  health?: Availability,
+  now = Date.now()
+) {
+  if (
+    !first.account ||
+    first.remaining === null ||
+    p.askCode !== true ||
+    p.limit < 2 ||
+    effectiveStrategy(p) !== 'quality' ||
+    p.planner === 'local' ||
+    p.blocked.includes(first.agent) ||
+    (p.planner !== 'auto' && p.planner !== first.agent)
+  )
+    return null
+  const provider = providers.find((a) => a.id === first.agent)
+  const account = provider?.accounts?.find((a) => a.active && a.key === first.account!.key)
+  if (
+    !provider ||
+    !account ||
+    account.remaining === null ||
+    account.updated <= 0 ||
+    account.updated > now + 60000 ||
+    now - account.updated > 15 * 60000
+  )
+    return null
+  const models = provider.models.filter(
+    (m) =>
+      m.efforts.some((e) => /^(?:high|xhigh|max)$/.test(e)) &&
+      !/(?:mini|flash|haiku|lite|nano|hydrogen|fast|luna|orchestrator)/i.test(m.id)
+  )
+  if (!models.length) return null
+  const route = plannerRoute({
+    mode: 'ask',
+    goal: 'Code review of an uncertain high-impact condition',
+    lang,
+    providers: [{ ...provider, accounts: [account], models }],
+    policy: { ...p, knownOnly: true },
+    stats: [],
+    health
+  })
+  if (
+    !route?.account ||
+    route.account.change ||
+    route.account.key !== first.account.key ||
+    !/^(?:high|xhigh|max)$/.test(route.effort) ||
+    route.remaining === null ||
+    health?.delay(route)
+  )
+    return null
+  // Account telemetry can lag the first answer. Hold both estimates unless
+  // the refreshed reading already reflects a larger debit.
+  const available = Math.min(route.remaining, first.remaining - first.account.estimate.cost)
+  if (available - route.account.reserve < route.account.estimate.cost) return null
+  return route
 }
 
 // Check the originally chosen route, including this task's forecast, against
