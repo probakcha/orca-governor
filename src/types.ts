@@ -111,6 +111,7 @@ export type Context = {
   overlap: string[]
   concurrent: number
   incomplete: boolean
+  inventoryLimited?: boolean
   dirtyStamp?: string
 }
 export type Piece = { title: string; kind: Kind; work: string; tests: string[]; files: string[] }
@@ -119,7 +120,20 @@ export type Material = {
   sources: { path: string; start: number; end: number; purpose: 'rule' | 'source' | 'test' | 'change' }[]
   digest: string
 }
+export type Lead = {
+  title: string
+  grounded: boolean
+  highRisk: boolean
+  refs: { path: string; line: number; digest: string }[]
+}
+export type FollowUp = {
+  flow: string
+  from: 'ask' | 'repair'
+  readOnly: boolean
+  leads: Lead[]
+}
 export type Plan = {
+  followUp?: FollowUp
   material?: Material
   corrections?: string[]
   goal: string
@@ -249,7 +263,13 @@ export type Run = {
   recovery?: 'checkpoint' | 'session'
 }
 export type History = { title: string; phase: Phase; when: number; count: number; agent: string }
-export type Book = { run: Run | null; preview: Preview | null; stats: Metric[]; history: History[] }
+export type Book = {
+  damage?: { id: string; saved: boolean; hasRun: boolean }
+  run: Run | null
+  preview: Preview | null
+  stats: Metric[]
+  history: History[]
+}
 export type Snapshot = {
   workspace: Omit<Source, 'path' | 'selector' | 'project'>
   context: Context

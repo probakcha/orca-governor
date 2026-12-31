@@ -13,6 +13,7 @@ import {
   directory,
   findProject,
   inventory,
+  trackedSources,
   rankedFiles,
   scoped
 } from './project.ts'
@@ -80,7 +81,8 @@ export function runFile(
   input: string | Dialogue = '',
   signal?: AbortSignal,
   environment?: NodeJS.ProcessEnv,
-  watch?: ProcessWatch
+  watch?: ProcessWatch,
+  collectGitPaths?: (chunk: Buffer) => void
 ): Promise<ProcessResult> {
   if (!file || !isAbsolute(file)) throw new Error('CLI_UNAVAILABLE')
   if (signal?.aborted) throw new Error('ABORTED')
@@ -152,6 +154,15 @@ export function runFile(
       stream.on('data', (b: Buffer) => {
         if (settled) return
         sizes[i] += b.length
+        if (collectGitPaths && i === 0) {
+          if (sizes[0] > 32_000_000) return done('GIT_UNAVAILABLE')
+          try {
+            collectGitPaths(b)
+          } catch {
+            done('GIT_UNAVAILABLE')
+          }
+          return
+        }
         if (sizes[i] <= 2_000_000) buffers[i].push(b)
         else cut = true
         if (watch && cut) return done('UNCONFIRMED_ANSWER')
@@ -241,14 +252,23 @@ export async function discover(s: Source) {
   ])
   return providersFrom(installed, models, account)
 }
-async function git(cwd: string, args: string[], avoid = cwd, signal?: AbortSignal) {
+async function git(
+  cwd: string,
+  args: string[],
+  avoid = cwd,
+  signal?: AbortSignal,
+  collectGitPaths?: (chunk: Buffer) => void
+) {
   const r = await runFile(
     binary('git', avoid),
     ['-c', 'core.fsmonitor=false', '-c', 'core.hooksPath=', '--no-pager', ...args],
     cwd,
     5500,
     '',
-    signal
+    signal,
+    undefined,
+    undefined,
+    collectGitPaths
   )
   if (r.cut || r.code !== 0) throw new Error('GIT_UNAVAILABLE')
   return r.stdout
@@ -390,17 +410,32 @@ export async function contextFor(
   ctx.git = !!gitRoot && !relative(path, gitRoot)
   const dotGit = await lstat(join(path, '.git')).catch(() => null)
   if (!ctx.git && dotGit) ctx.incomplete = true
-  let tracked: string[] | undefined
+  let tracked
   if (gitRoot) {
-    tracked = await git(path, ['ls-files', '-z', '--', '.'], s.path, signal)
-      .then((text) => text.split('\0').filter(Boolean))
-      .catch(() => {
-        ctx.incomplete = true
-        return []
+    // Consume NUL-delimited Git output without buffering the whole listing.
+    const decoder = new StringDecoder('utf8')
+    const candidates = trackedSources(goal, !!governor, readOnly)
+    let tail = ''
+    try {
+      await git(path, ['ls-files', '-z', '--', '.'], s.path, signal, (chunk) => {
+        const batch = (tail + decoder.write(chunk)).split('\0')
+        tail = batch.pop()!
+        if (tail.length > 8192) throw Error('GIT_UNAVAILABLE')
+        for (const name of batch) candidates.add(name)
       })
-  } else if (dotGit) tracked = []
+      if (tail + decoder.end()) throw Error('GIT_UNAVAILABLE')
+      tracked = candidates.finish()
+    } catch {
+      checkCancelled(signal)
+      tracked = { paths: [], limited: true }
+    }
+  } else if (dotGit) tracked = { paths: [], limited: true }
   checkCancelled(signal)
   const project = await inventory(path, tracked, signal)
+  if (project.limited) {
+    ctx.inventoryLimited = true
+    ctx.incomplete = true
+  }
   checkCancelled(signal)
   ctx.stack = project.stack
   const hints = project.hints.map((p) => scoped(root, p))

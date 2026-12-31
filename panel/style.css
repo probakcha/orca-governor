@@ -1156,3 +1156,87 @@ a {
     gap: 1px 9px;
   }
 }
+.next-step {
+  margin: 14px 0 8px;
+  border-top: 1px solid var(--line);
+  padding-top: 12px;
+  container-type: inline-size;
+}
+.next-top,
+.next-actions {
+  display: flex;
+  gap: 6px;
+  align-items: center;
+  justify-content: space-between;
+}
+.next-top h3 {
+  margin: 0;
+  font-size: 13px;
+}
+#nextCount,
+.next-item small {
+  color: var(--sub);
+  font-size: 11px;
+}
+#nextNote {
+  margin: 4px 0 10px;
+}
+.next-actions button {
+  flex: 1;
+  min-width: 0;
+  min-height: 34px;
+  padding-inline: 4px;
+  font-size: 12px;
+}
+.next-step details {
+  margin-top: 6px;
+}
+.next-step summary {
+  font-size: 12px;
+}
+.next-item {
+  display: flex;
+  align-items: flex-start;
+  gap: 7px;
+  cursor: pointer;
+  padding-block: 6px;
+  font-size: 12px;
+}
+.next-item small {
+  display: block;
+  margin-top: 1px;
+  overflow-wrap: anywhere;
+}
+.next-item input[type='checkbox'] {
+  flex-shrink: 0;
+  margin: 3px 0 0;
+}
+.next-edit {
+  display: block;
+  font-size: 12px;
+  margin-top: 8px;
+}
+.next-edit textarea {
+  width: 100%;
+  margin-top: 5px;
+  font-size: 12px;
+  min-height: 84px;
+}
+@container (max-width:195px) {
+  .next-actions button {
+    font-size: 11px;
+    padding-inline: 1px;
+  }
+}
+@container (max-width:155px) {
+  .next-actions {
+    display: grid;
+    grid-template-columns: minmax(0, 1fr);
+  }
+}
+.next-return {
+  margin-bottom: 6px;
+}
+.damage h2 {
+  color: var(--bad);
+}

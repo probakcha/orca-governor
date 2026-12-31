@@ -5,7 +5,7 @@ import { dirname, join } from 'node:path'
 import { tmpdir } from 'node:os'
 import { binary, contextFor, runFile, verify } from './local.ts'
 import { advisorPrompt, draft, taskPrompt } from './planning.ts'
-import { findProject, projectFile } from './project.ts'
+import { findProject, projectFile, inventory, trackedSources } from './project.ts'
 import { healthFrom, ownPackage, plainAnswer, reviewFor, reviewTrace } from './review.ts'
 import { preferences } from './types.ts'
 import type { Context, Provider, Run, Source } from './types.ts'
@@ -392,5 +392,102 @@ test('targeted excerpts pair callers with implementations and respect explicit f
     const all = await reviewFor(s, await contextFor(s, [], 0, q, true), q, true)
     assert.ok(all.review.files.length <= 7)
     assert.ok(all.review.files.reduce((n, f) => n + f.text.length, 0) <= 12000)
+  })
+})
+
+test('bilingual project questions get the same evidence without attaching code to general definitions', async () => {
+  await fixture(async (s, put) => {
+    await put('src/main.ts', 'export function handleRequest() { return 1 }')
+    const c = await contextFor(s, [], 0, 'src/main.ts', true)
+    for (const goal of [
+      'Check for security vulnerabilities.',
+      '보안 취약점을 확인해 줘.',
+      'Explain the new feature.',
+      '새 기능을 설명해 줘.',
+      'Debug the crash.',
+      '충돌을 디버깅해 줘.',
+      'How would you refactor this?',
+      '어떻게 리팩토링할까?',
+      'What is our security model?',
+      'What are the security vulnerabilities?',
+      'What is wrong with the login feature?'
+    ]) {
+      const yes = await reviewFor(s, c, goal, true)
+      assert.ok(
+        yes.review.files.some((f) => f.path === 'src/main.ts'),
+        goal
+      )
+      assert.equal((await reviewFor(s, c, goal, false)).review.files.length, 0)
+    }
+    for (const goal of [
+      'What is security?',
+      '보안이란 뭐야?',
+      'Define refactoring',
+      'Explain debugging.',
+      'What does security mean?',
+      'What is a feature?',
+      '몇 시야?'
+    ]) {
+      assert.equal((await reviewFor(s, c, goal, true)).review.files.length, 0, goal)
+    }
+  })
+})
+
+test('source inventory budgets apply after filtering and report real overflow, even across batches', async () => {
+  await fixture(async (s, put) => {
+    await put('src/main.ts', 'export const number = 1')
+    const assets = Array.from({ length: 12000 }, (_, i) => 'assets/' + i + '.png')
+    const inv = await inventory(s.path, [...assets, 'secrets/hidden.ts', 'src/main.ts'])
+    assert.deepEqual(inv.paths, ['src/main.ts'])
+    assert.equal(inv.limited, false)
+    const select = trackedSources('Inspect src/tail.ts')
+    for (let i = 0; i < 12000; i++) select.add('src/a' + i + '.ts')
+    assert.equal(select.finish().limited, false)
+    for (let i = 0; i < 12001; i++) select.add('src/b' + i + '.ts')
+    select.add('src/tail.ts')
+    select.add('README.md')
+    const final = select.finish()
+    assert.equal(final.limited, true)
+    assert.equal(final.paths.length, 12000)
+    assert.ok(final.paths.includes('src/tail.ts') && final.paths.includes('README.md'))
+  })
+})
+
+test('a qualified path wins even when over twelve thousand files share the same name', () => {
+  const selected = trackedSources('Review src\\checkout\\details\\index.ts:42', false, true)
+  for (let i = 0; i < 12001; i++) selected.add('src/' + i + '/index.ts')
+  selected.add('src/checkout/details/index.ts')
+  const result = selected.finish()
+  assert.equal(result.limited, true)
+  assert.equal(result.paths[0], 'src/checkout/details/index.ts')
+})
+
+test('streamed Git lists over two MB retain eligible sources after assets and flag source overflow', async () => {
+  await fixture(async (s, put) => {
+    const git = binary('git', s.path)
+    if (!git) return
+    async function command(args: string[], input = '') {
+      const r = await runFile(git, args, s.path, 20000, input)
+      assert.equal(r.code, 0, r.stderr)
+      return r.stdout.trim()
+    }
+    await command(['init', '--quiet'])
+    await put('src/tail.ts', 'export const main=1')
+    const hash = await command(['hash-object', '-w', 'src/tail.ts'])
+    const stage = async (name: (i: number) => string) =>
+      command(
+        ['update-index', '--index-info'],
+        Array.from({ length: 12001 }, (_, i) => '100644 ' + hash + '\t' + name(i) + '\n').join('')
+      )
+    await stage((i) => 'assets/' + 'a'.repeat(170) + i + '.png')
+    await command(['add', '--', 'src/tail.ts'])
+    const before = await contextFor(s, [], 0, 'Review src/tail.ts', true)
+    assert.deepEqual(before.paths, ['src/tail.ts'])
+    assert.equal(before.incomplete, false)
+    await stage((i) => 'src/example' + i + '.ts')
+    const after = await contextFor(s, [], 0, 'Review src/tail.ts', true)
+    assert.equal(after.paths[0], 'src/tail.ts')
+    assert.equal(after.inventoryLimited, true)
+    assert.equal(after.incomplete, true)
   })
 })

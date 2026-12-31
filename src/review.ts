@@ -1,3 +1,4 @@
+import { createHash } from 'node:crypto'
 import { dirname, basename } from 'node:path'
 import { fileURLToPath } from 'node:url'
 import { cli, contextFor } from './local.ts'
@@ -11,7 +12,7 @@ import {
   terms
 } from './project.ts'
 import { checkNames, list, object, say, str } from './types.ts'
-import type { Context, Lang, Source, Material } from './types.ts'
+import type { Context, Lang, Source, Material, Lead } from './types.ts'
 
 import { isReview } from './intent.ts'
 import { packEvidence, ranges, numbered } from './evidence.ts'
@@ -82,9 +83,16 @@ const testFile = /(?:^|\/)(?:tests?\/|[^/]*\.(?:test|spec)\.)/i
 const implementation =
   /(?:\b(?:function|class|def|func|fn|interface|throw|catch|return|if|await)\b|=>|\b(?:describe|test)\()/
 function relevant(goal: string, c: Context) {
+  // General definitions should not disclose code just because a term
+  // like "security" is present. Explicit project/file questions still win.
+  const general =
+    /^(?:(?:(?:what (?:is|are)|define|explain|tell me about)\s+(?:an?\s+)?(?:security|features?|debug(?:ging)?|refactor(?:ing)?)|what does (?:security|feature|debug(?:ging)?|refactor(?:ing)?) mean)(?:\s+in general)?|(?:보안|기능|디버그|디버깅|리팩토링|리팩터링)(?:이란|란|이|가|의)?\s*(?:뭐(?:야|예요|죠|지)?|무슨\s*뜻(?:이야|인가요)?|뜻|정의))(?:[.?!。！？\s]*)$/i.test(
+      goal.trim()
+    )
+  if (general) return false
   if (
     governorQuestion(goal) ||
-    /이 (?:구조|서비스|앱)|코드|프로젝트|구조|기능|점검|오류|버그|느려|개선|보완|리뷰|검토|저장소|구현|수정|작동|동작|디버그|함수|모듈|클래스|보안|로직|파일|개발|테스트|품질|배포|화면|사용량|계정|설치|라우팅|설정|모델|빌드|성능|통합|연동|로딩|로그인|검색|주문|버튼|\b(?:code|review|repo|project|app|workspace|bug|improve|optimi[sz]e|diagnose|fix|architecture|logic|audit|function|module|class|files?|tests?|build|errors?|implementation|performance|enhance|issue)\b/i.test(
+    /이 (?:구조|서비스|앱)|코드|프로젝트|구조|기능|점검|오류|버그|느려|개선|보완|리뷰|검토|저장소|구현|수정|작동|동작|디버그|디버깅|리팩터링|리팩토링|함수|모듈|클래스|보안|로직|파일|개발|테스트|품질|배포|화면|사용량|계정|설치|라우팅|설정|모델|빌드|성능|통합|연동|로딩|로그인|검색|주문|버튼|\b(?:code|review|repo|project|app|workspace|bug|improve|optimi[sz]e|diagnose|fix|architecture|logic|audit|function|module|class|files?|tests?|build|errors?|implementation|performance|enhance|issues?|security|vulnerabilit(?:y|ies)|features?|debug(?:ging|ged|s)?|refactor(?:ing|ed|s)?)\b/i.test(
       goal
     )
   )
@@ -120,6 +128,27 @@ async function verifyExcerpts(base: string, files: Excerpt[], signal?: AbortSign
   }
 }
 
+export const lineDigest = (text: string) => createHash('sha256').update(text).digest('hex')
+
+// A suggestion carries fingerprints of cited lines, never source excerpts.
+// Check access again both before planning and at the first write boundary.
+export async function verifyLeads(base: string, leads: Lead[], signal?: AbortSignal) {
+  const refs = leads.flatMap((x) => x.refs)
+  if (!refs.length) return
+  const paths = [...new Set(refs.map((r) => r.path))]
+  if ((await allowedPaths(base, paths, paths.length, signal)).length !== paths.length)
+    throw Error('CHANGED')
+  for (const path of paths) {
+    const text = await projectFile(base, path, 160000, signal)
+    checkCancelled(signal)
+    if (!text || privateBlock.test(text)) throw Error('CHANGED')
+    const rows = redactedRows(text)
+    for (const r of refs.filter((r) => r.path === path)) {
+      const row = rows[r.line - 1]
+      if (!row || row === '…' || lineDigest(row) !== r.digest) throw Error('CHANGED')
+    }
+  }
+}
 function excerpt(
   path: string,
   text: string,

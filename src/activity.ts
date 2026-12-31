@@ -265,7 +265,7 @@ export function executionActivity(run: Run): Activity | undefined {
     run.results.filter((r) => r.number === number && r.dispatch !== run.lastDispatch).length + 1
   return {
     id: run.lastDispatch,
-    goal: p.plan.traceId || run.id,
+    goal: p.plan.followUp?.flow || p.plan.traceId || run.id,
     run: run.id,
     area: areaKey(p.context.root),
     topic: topicFor(p.plan.goal),

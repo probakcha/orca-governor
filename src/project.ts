@@ -293,7 +293,36 @@ export async function allowedPaths(
   return safe
 }
 
-export async function inventory(dir: string, tracked?: string[], signal?: AbortSignal) {
+// Count only admissible source candidates. Rank across batches so that an
+// explicitly named late file can displace a lower ranked candidate.
+type Tracked = { paths: string[]; limited: boolean }
+export function trackedSources(goal = '', self = false, review = false) {
+  const limit = 12000
+  let paths: string[] = []
+  let limited = false
+  const reduce = () => {
+    if (paths.length <= limit) return
+    limited = true
+    const ranked = goal ? rankedFiles(paths, goal, self, review) : paths
+    paths = [...new Set([...guides.filter((g) => paths.includes(g)), ...ranked.slice(0, limit)])].slice(
+      0,
+      limit
+    )
+  }
+  return {
+    add(path: string) {
+      if (!sourceFile(path) || !eligiblePath(path)) return
+      paths.push(path)
+      if (paths.length >= limit * 2) reduce()
+    },
+    finish(): Tracked {
+      reduce()
+      return { paths, limited }
+    }
+  }
+}
+
+export async function inventory(dir: string, tracked?: string[] | Tracked, signal?: AbortSignal) {
   const entry = await entries(dir, first(), signal)
   const { names } = entry
   const stack = [
@@ -312,9 +341,16 @@ export async function inventory(dir: string, tracked?: string[], signal?: AbortS
       )
       .slice(0, 8)
   )
-  const paths: string[] = []
+  let paths: string[] = []
+  let limited = false
   if (tracked) {
-    for (const p of tracked.slice(0, 12000)) if (eligiblePath(p) && sourceFile(p)) paths.push(p)
+    if (Array.isArray(tracked)) {
+      const selection = trackedSources()
+      for (const p of tracked) selection.add(p)
+      tracked = selection.finish()
+    }
+    paths = tracked.paths
+    limited = tracked.limited
   } else {
     for (const n of names) if (sourceFile(n)) paths.push(n)
     const q = entry.children.slice(0, 96)
@@ -328,7 +364,7 @@ export async function inventory(dir: string, tracked?: string[], signal?: AbortS
     }
   }
   const hints = guides.filter((n) => names.has(n) && paths.includes(n))
-  return { names, paths, hints, stack, scripts: object(pkg.scripts) }
+  return { names, paths, hints, stack, limited, scripts: object(pkg.scripts) }
 }
 
 const concepts: [RegExp, string[]][] = [
@@ -352,6 +388,9 @@ const concepts: [RegExp, string[]][] = [
     ['ask', 'review', 'project', 'context', 'local', 'advisor']
   ],
   [/검증|테스트|testing/i, ['test', 'verify', 'check']],
+  [/보안|\bsecurity\b|vulnerabilit/i, ['security', 'auth', 'permission', 'access']],
+  [/리팩터링|리팩토링|\brefactor(?:ing)?\b/i, ['refactor']],
+  [/디버그|\bdebug(?:ging)?\b/i, ['debug', 'error', 'fail']],
   [/문서|설치|가이드|readme/i, ['readme', 'docs', 'install']],
   [/실행|재시도|복구|중단|인계|resume|retry/i, ['engine', 'recover', 'worker', 'run']],
   [/버그|오류|예외|error/i, ['error', 'catch', 'throw', 'fail']],
@@ -371,12 +410,14 @@ export function terms(goal: string) {
 }
 export function rankedFiles(paths: string[], goal: string, self = false, review = false) {
   const words = terms(goal)
-  const lower = goal.toLowerCase()
+  const lower = goal.toLowerCase().replace(/\\/g, '/')
   const score = (p: string) => {
     const path = p.toLowerCase()
     const name = basename(path)
     let n =
-      Number(lower.includes(name)) * 160 + Number(/^(src|app|lib|server|client|panel)\//.test(p)) * 5
+      Number(path.includes('/') && lower.includes(path)) * 1000 +
+      Number(lower.includes(name)) * 160 +
+      Number(/^(src|app|lib|server|client|panel)\//.test(p)) * 5
     for (const word of words) if (path.includes(word)) n += name.includes(word) ? 20 : 9
     if (/(\.test\.|\.spec\.|^tests?\/)/.test(path)) n -= 9
     if (/^(?:src\/)?(index|main|app|server|worker)\.[a-z]+$/.test(path)) n += 5

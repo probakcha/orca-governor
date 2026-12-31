@@ -2,8 +2,8 @@
   "manifestVersion": 2,
   "id": "governor",
   "name": "Governor",
-  "version": "5.1.0",
-  "description": "Describe your goal. Governor routes models, checks review evidence and flags token-heavy options. Retry incomplete replies on your terms. English / 한국어.",
+  "version": "6.0.0",
+  "description": "Ask about your project, then choose a plan or run directly. Governor selects agents, verifies findings and tracks model usage across steps. English / 한국어",
   "author": {
     "name": "probakcha",
     "url": "https://github.com/probakcha"
@@ -28,13 +28,13 @@
     },
     {
       "path": "assets/review-en.png",
-      "alt": "Sample order export review with evidence and open questions.",
-      "caption": "See reviewed lines, possible issues and the number of model calls."
+      "alt": "Sample order export review with two next actions and an optional scope editor.",
+      "caption": "Continue with a plan or Auto run. Choose which findings to address."
     },
     {
       "path": "assets/review-ko.png",
-      "alt": "주문 내보내기 코드 검토에서 근거를 대조한 항목과 추가 확인이 필요한 항목의 예시.",
-      "caption": "판단의 근거와 검토 범위, AI 호출 횟수를 확인하세요."
+      "alt": "주문 내보내기 검토 예시와 계획 세우기, 자동 실행 버튼.",
+      "caption": "검토 결과에서 계획을 세우거나 바로 실행하세요. 필요한 항목만 선택할 수 있습니다."
     },
     {
       "path": "assets/accounts-en.png",

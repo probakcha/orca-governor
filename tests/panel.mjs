@@ -10,7 +10,11 @@ import { normalizeGroups, selection } from '../src/accounts.ts'
 const folder = fileURLToPath(new URL('../panel/', import.meta.url))
 const html = readFileSync(folder + 'index.html', 'utf8')
 const src =
-  readFileSync(folder + 'insights.js', 'utf8') + '\n;\n' + readFileSync(folder + 'app.js', 'utf8')
+  readFileSync(folder + 'insights.js', 'utf8') +
+  '\n;\n' +
+  readFileSync(folder + 'next.js', 'utf8') +
+  '\n;\n' +
+  readFileSync(folder + 'app.js', 'utf8')
 const context = {
   stack: ['Node.js'],
   git: true,
@@ -206,7 +210,8 @@ const request = async (name, data, options) => {
           data: { answer: '<img src=x onerror=oops()>', route: 'example', id: 'example' }
         }
       }
-      const { lang, mode, goal } = data
+      const { lang, mode } = data
+      const goal = data.next ? data.next.instruction + '\n' + data.goal : data.goal
       last.draft = data
       planning({ workspace: 'abc', name: 'Codex', model: 'gpt-example', effort: 'medium' })
       assert.match($('#busy').textContent, /Codex · gpt-example · medium/)
@@ -256,12 +261,24 @@ const request = async (name, data, options) => {
                   acceptance: ['Check']
                 })
       )
+      if (data.next) {
+        p.plan.followUp = {
+          flow: traceId,
+          readOnly: last.offer.readOnly,
+          leads: data.next.selected.map((i) => ({
+            ...last.offer.leads[i],
+            refs: [{ path: 'src/file.ts', line: 42 }]
+          }))
+        }
+        if (last.offer.readOnly) p.reviews.push('Read-only approval')
+      }
       if (mode === 'ask') p.plan.traceId = traceId
       if (['auto', 'plan'].includes(mode)) book.preview = p
       const reply = {
         ok: true,
         data: {
           preview: p,
+          next: mode === 'ask' && !last.fail ? last.offer : undefined,
           trace,
           refreshUsage: mode === 'ask' || mode === 'enhance',
           recovery: last.fail
@@ -276,7 +293,12 @@ const request = async (name, data, options) => {
       }
       return reply
     }
+    case 'repairBook':
+      assert.ok(book.damage.saved && data.confirmed && data.id === book.damage.id)
+      delete book.damage
+      return { ok: true, data: true }
     case 'start':
+      last.started = data
       assert.equal(data.key, book.preview.key)
       assert.equal(book.preview.blocks.length, 0)
       assert.ok(!book.preview.plan.question)
@@ -673,6 +695,95 @@ await click('[data-action="groups"]')
 await click('[data-action="group-remove"]')
 await click('[data-action="group-cancel"]')
 assert.equal(groups.pools.length, 1)
+// A visible choice is never consent. Opening, narrowing or revisiting an
+// answer is free and cannot dispatch work, including after a re-render.
+const countRequests = (name) => outbound.filter((n) => n === name).length
+const suggestion = {
+  token: 'panel-test',
+  instruction: 'Reproduce and fix only verified findings.',
+  readOnly: false,
+  cautious: false,
+  leads: [
+    { title: 'A scope <img src=x>', refs: ['src/file.ts:42'], grounded: true },
+    { title: 'Needs confirmation', refs: ['src/other.ts:3'], grounded: false }
+  ]
+}
+last.offer = suggestion
+await click('[data-mode="ask"]')
+type('#goal', 'Review the pagination helper')
+await click('#submit')
+assert.ok($('.next-step'))
+assert.equal($('.next-step details').open, false)
+assert.ok(!$('.next-step img'))
+assert.match($('.next-step').textContent, /A scope <img/)
+const choices = ['[data-action="next-plan"]', '[data-action="next-auto"]']
+assert.ok($(choices[0]).classList.contains('primary'))
+assert.ok(!$(choices[1]).classList.contains('primary'))
+const prior = countRequests('draft')
+const starts = countRequests('start')
+await click('.next-step summary')
+await click('[data-lead="1"]')
+assert.equal($('#nextCount').textContent, '1 selected')
+assert.ok($(choices[1]).classList.contains('primary'))
+await click('[data-lead="0"]')
+assert.ok(choices.every((s) => $(s).disabled))
+await click('[data-lead="0"]')
+type('#nextPrompt', '')
+assert.ok(choices.every((s) => $(s).disabled))
+type('#nextPrompt', 'Keep existing behavior')
+assert.ok($(choices[0]).classList.contains('primary'))
+assert.equal(countRequests('draft'), prior)
+await click(choices[0])
+assert.equal(last.draft.next.token, 'panel-test')
+assert.equal(last.draft.next.instruction, 'Keep existing behavior')
+assert.equal(JSON.stringify(last.draft.next.selected), '[0]')
+assert.equal(last.draft.mode, 'plan')
+assert.equal(countRequests('start'), starts)
+assert.match($('#work').textContent, /Run this plan/)
+assert.equal($('#composer').hidden, true)
+await click('[data-action="export"]')
+assert.match(last.report, /Selected scope/)
+assert.doesNotMatch(last.report, /Needs confirmation/)
+assert.ok(!$('#work img'))
+assert.ok($('#work [data-usage="' + traceId + '"]'))
+await click('[data-action="back-answer"]')
+assert.equal($('#goal').value, 'Review the pagination helper')
+assert.equal($('#composer').hidden, false)
+assert.equal($('#nextPrompt').value, 'Keep existing behavior')
+assert.equal($('[data-lead="1"]').checked, false)
+assert.equal(countRequests('draft'), prior + 1)
+await click(choices[0])
+assert.equal(countRequests('draft'), prior + 1)
+await click('[data-action="execute"]')
+assert.equal(countRequests('draft'), prior + 1)
+assert.equal(countRequests('start'), starts + 1)
+last.offer = { ...suggestion, leads: suggestion.leads.slice(0, 1) }
+await click('[data-mode="ask"]')
+type('#goal', 'Fix just this typo')
+await click('#submit')
+assert.ok($(choices[1]).classList.contains('primary'))
+$(choices[1]).click()
+$(choices[1])?.click()
+await wait()
+assert.equal(last.draft.mode, 'auto')
+assert.equal(countRequests('start'), starts + 2)
+assert.equal(last.started.reviewed, false)
+assert.equal(last.started.scopeApproved, undefined)
+last.offer = { ...last.offer, readOnly: true, cautious: true }
+await click('[data-mode="ask"]')
+type('#goal', 'Review only')
+await click('#submit')
+await click(choices[1])
+assert.match($('#work').textContent, /Allow edits and run/)
+assert.equal(countRequests('start'), starts + 2)
+await click('[data-action="execute"]')
+assert.equal(last.started.scopeApproved, true)
+assert.equal(countRequests('start'), starts + 3)
+await click('[data-mode="ask"]')
+await click('#submit')
+type('#goal', 'Different question')
+assert.equal($('.next-step'), null)
+delete last.offer
 const preview = await draft({
   goal: 'Use this',
   lang: 'en',
@@ -718,7 +829,31 @@ assert.equal(last.recover.run, 'run-123')
 await click('[data-action="report"]')
 assert.match(last.report, /abc123/)
 assert.match(last.report, /Local check failed/)
+book.run.phase = 'failed'
+delete book.run.recovery
+book.remainingChecks = ['node --test']
+await click('#reload')
+assert.ok($('[data-action="fix-remaining"]'))
+await click('[data-action="fix-remaining"]')
+assert.equal(last.draft.repair, 'run-123')
+assert.equal(last.draft.mode, 'plan')
+assert.equal(countRequests('start'), starts + 3)
+book.preview = null
+book.run = null
+book.damage = { saved: false, id: 'broken' }
+await click('#reload')
+assert.ok($('#composer').hidden && $('#submit').disabled)
+assert.match($('#work').textContent, /Backup failed/)
+assert.ok(!$('[data-action="repair-book"]'))
+book.damage.saved = true
+await click('#reload')
+assert.ok($('.damage'))
+assert.equal(countRequests('repairBook'), 0)
+await click('[data-action="repair-book"]')
+assert.equal(countRequests('repairBook'), 1)
+assert.ok(!$('#composer').hidden)
+assert.ok(!$('.damage'))
 dom.window.close()
 console.log(
-  'OK · independent Ultra and Persistent controls, adjustment history, review scope, excerpts, project choice, privacy, XSS, planning, accounts, handoff, history, model insights, workspace scope, AI analysis and locales'
+  'OK · Ask to Plan and Auto, scoped prompts, approval, back navigation, recovery, independent Ultra and Persistent controls, adjustment history, review scope, excerpts, project choice, privacy, XSS, planning, accounts, handoff, history, model insights, workspace scope, AI analysis and locales'
 )

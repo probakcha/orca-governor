@@ -42,11 +42,15 @@ function begin(book: Book, p: Preview) {
     const r = book.run
     book.history = [
       {
-        title: r.preview.plan.goal.slice(0, 105),
-        agent: r.route.name,
+        title: (
+          r.preview.plan?.followUp?.leads.map((l) => l.title).join(' · ') ||
+          r.preview.plan?.goal ||
+          say(p.lang, '이전 실행', 'Previous run')
+        ).slice(0, 105),
+        agent: r.route?.name || 'Orca',
         phase: r.phase,
-        when: r.changed,
-        count: r.launches
+        when: r.changed || Date.now(),
+        count: r.launches || 0
       },
       ...book.history
     ].slice(0, 10)

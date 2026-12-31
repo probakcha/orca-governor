@@ -1,4 +1,4 @@
-# Governor 5.1.0 for Orca
+# Governor 6.0.0 for Orca
 
 [한국어 안내](README.ko.md) · [Plugin page](https://orca.dev/plugins/probakcha/orca-governor) · [Releases](https://github.com/probakcha/orca-governor/releases)
 
@@ -19,18 +19,30 @@ orca plugin update probakcha.governor
 For a new GitHub installation, review the access notice and run the approval command Orca prints only if you agree.
 
 ```sh
-orca plugin install probakcha/orca-governor@v5.1.0
+orca plugin install probakcha/orca-governor@v6.0.0
 ```
 
-Version 5.1 uses the same Orca permissions as 5.0, including `history:read` for session totals. Reading local session files requires a separate opt-in for each workspace. Review the access shown by Orca when upgrading. Open with `orca plugin open probakcha.governor`. The update preserves workspace preferences, history, account groups and statistics. Regenerate an old preview for current project and account information. There is no automatic replay on upgrade. Governor supports local folders and Git worktrees. SSH, WSL and paired servers are excluded.
+Version 6.0 uses the same Orca permissions as 5.1, including `history:read` for session totals. Reading local session files requires a separate opt-in for each workspace. Review the access shown by Orca when upgrading. Open with `orca plugin open probakcha.governor`. The update preserves workspace preferences, history, account groups and statistics. Regenerate an old preview for current project and account information. There is no automatic replay on upgrade. Governor supports local folders and Git worktrees. SSH, WSL and paired servers are excluded.
 
 ## From goal to result
 
 - **Auto** chooses the steps, tools and routing. It pauses for unresolved product questions, sensitive changes, existing edits, conflicts or insufficient evidence of available resources.
-- **Plan** previews the scope, acceptance criteria and routing. Use **Revise plan** to change the brief and **Run plan** to start. Save a Markdown copy of a plan or report at any time.
+- **Plan** previews the scope, acceptance criteria and routing. Use **Revise plan** to change the brief and **Run this plan** to start. Save a Markdown copy of a plan or report at any time.
 - **Enhance** expands a request with acceptance criteria. **Undo** restores the original. Import UTF-8 Markdown or plain text up to 6,000 characters with the paperclip.
 - **Ask** answers questions about the project without starting implementation. It also works with a selected account group.
 - Ctrl or ⌘ with Enter submits the current mode. Switch between English and Korean at the top of the panel.
+
+## Continue from an answer
+
+When a project question leads to an actionable change, the answer offers **Create plan** and **Auto run**. Both stay in the same position. Governor highlights one suggestion and waits for your choice.
+
+- **Create plan** is recommended for several findings or open questions. Choose **Run this plan** to recheck the execution conditions and use the existing plan. An unchanged plan needs no new planner call.
+- **Auto run** can take a small, clear, low-risk change straight to a locally prepared step. More complex work can use the planner in the background. Open findings, product decisions, existing edits, sensitive changes or unknown quota can pause execution for review.
+- Expand **Scope and suggested prompt** to select up to three findings or edit the prompt. Governor carries your original constraints forward. It asks the agent to inspect the current code and callers, then fix only reproduced problems. A read-only request requires **Allow edits and run** before implementation. Other exclusions still apply.
+- **Back to answer** restores the previous selection and edits in the same panel. Displaying a suggestion, selecting items and going back use no model calls. Suggestions expire after 30 minutes and are bound to the original workspace and branch. A new question or worker restart can invalidate them. Ask again if cited lines or file access changed.
+- **Usage by stage** groups the question, planning and implementation under one goal. Only actual requests count. Missing token measurements stay unknown.
+
+Informational answers, failed requests and reviews with no usable findings do not offer execution. If the review used the installed Governor package, open its source checkout to continue with changes.
 
 ## Keep token usage in view
 
@@ -82,6 +94,8 @@ Governor uses the live Orca catalog and requires a supporting Codex model and kn
 Governor looks for a project in the current workspace, up to three levels and 64 directories deep. A unique project or a project named in your request takes priority. If there are several plausible targets, select one in the panel.
 
 Expand the review scope below the answer to see how many files Governor examined locally, the lines shared and the number of model calls. Add a location such as `src/worker.ts:100` to focus a question. Ask runs no project code or tests.
+
+Governor filters Git entries for eligible source candidates before applying a 12,000-file limit. Images and excluded paths do not count. Larger lists prioritize named and relevant files. A partial list or a failed inventory is flagged. The excerpt budget is independent of this local file limit. English and Korean questions about security, features, debugging and refactoring can find project code.
 
 ### Reading a review
 
@@ -178,6 +192,9 @@ Governor keeps the current account across related steps when it has enough capac
 - A failed step gets at most one alternative attempt after review of the failure and budget. A quota handoff requires an ended step with a matching limit report, an exhausted account confirmed by Orca, switching permission and remaining budget. Sensitive runs do not automatically hand off on failure. A missing launch acknowledgment or fallback to a terminal requires inspection in Orca.
 - Repeated failed tools or 15 minutes without visible progress hold the queue. **Stop queue** stops tracking and further dispatches. Stop the live turn in its Orca chat.
 
+- **Plan remaining fixes** is available after a completed attempt with a concrete local check failure. The new plan targets only the failed checks and preserves completed work. Starting it requires another choice and uses a fresh launch budget. Ambiguous sessions and setup failures do not offer this action.
+- **Work records need attention** means Governor has blocked new work. It keeps the original in local plugin storage and verifies a backup. Check Orca for ongoing agents before choosing **Review recovery**. Recovery salvages intact history and metrics, discards pending plans and never resends an interrupted task. If the backup cannot be verified, the original stays in place.
+
 ## Access and privacy
 
 Governor is an independent community plugin. Its trusted Node worker runs with the local user's OS permissions. Orca grants `workspace:read`, `agent:read`, `agent:launch`, `history:read` and `storage:own`. It installs no global hooks or proxy. The worker uses the local Orca CLI for discovery, account selection and agent launches. It keeps masked labels and opaque keys for routing and does not store raw account records or sign-in secrets. No developer service or analytics endpoint is involved.
@@ -188,9 +205,9 @@ The planner runs in a temporary directory outside the workspace. It passes the g
 
 **Code sharing in Ask is on by default.** Turn off **Settings → Include excerpts in Ask** to omit file contents. The first Ask review can send up to seven files and 12,000 excerpt characters total, independently of the planning option. A code review naming one file has an 8,000-character excerpt budget. An eligible Quality check can send one additional prompt of up to 3,600 characters, including at most 1,150 new characters from the same files. These character limits do not measure billed tokens. In a Git repository it samples tracked files. Governor filters hidden paths, symbolic links, generated files, common credential files and lines resembling secrets. Filtering is imperfect. Disable both sharing options for repositories with sharing restrictions.
 
-Governor keeps Ask replies and excerpts out of its saved plans and history. Provider and CLI retention policies and charges apply. **Implementation prompts remain in the Orca work chat and may be visible in local process arguments.** Keep secrets out of prompts.
+Governor keeps full Ask replies and source excerpts out of saved plans and history. Choosing a follow-up includes your original question, edited request, selected titles and file references in the plan and execution request. Line fingerprints stay local. The model usage ledger omits the question text and cited code. Provider and CLI retention policies and charges apply. **Implementation prompts remain in the Orca work chat and may be visible in local process arguments.** Keep secrets out of prompts.
 
-**Settings → Clear history** deletes Governor's saved plan, run history, usage ledger, ratings, local names and statistics for the current workspace. It preserves account groups, preferences including local model access, existing Orca chats, provider session files and exports.
+**Settings → Clear history** deletes Governor's saved plan, run history, recovery backups, usage ledger, ratings, local names and statistics for the current workspace. It preserves account groups, preferences including local model access, existing Orca chats, provider session files and exports.
 
 ## Development
 

@@ -46,12 +46,15 @@ export class Journal {
     }
   }
   // Writes run under the same workspace lock as planning and checkpoints.
-  async remember(key: string, row: Activity) {
+  async remember(key: string, row: Activity, adoptedId = row.goal) {
     try {
       const book = await this.read(key)
       if (!putActivity(book, row)) return
       if (row.stage === 'execute') {
-        const plan = book.rows.find((a) => a.id === row.goal && a.outcome === 'answered')
+        const plan = book.rows.find(
+          (a) =>
+            a.id === adoptedId && (a.stage === 'plan' || a.stage === 'auto') && a.outcome === 'answered'
+        )
         if (plan) plan.adopted = true
       }
       await this.save(key, book)
