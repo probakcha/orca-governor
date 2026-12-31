@@ -1,9 +1,11 @@
 import type { JsonValue, OrcaWorkerApi } from 'orca/worker'
-import { createHash } from 'node:crypto'
+import { isDeepStrictEqual } from 'node:util'
+import { createHash, randomUUID } from 'node:crypto'
 import { active, initialBook, list, object, str, preferences } from './types.ts'
 import type { Book, Mode, Provider, Source, RecordValue } from './types.ts'
 import {
   cli,
+  accountCall,
   cliPlanners,
   contextFor,
   discover,
@@ -12,7 +14,9 @@ import {
   verify,
   binary
 } from './local.ts'
-import { start, tick, stop } from './engine.ts'
+import { start, tick, stop, recover, unchanged, conflict } from './engine.ts'
+import { groupKey, normalizeGroups, selection } from './accounts.ts'
+import { LaunchGate, checkPolicy, hostBusy } from './gate.ts'
 import type { Port } from './engine.ts'
 import { draft, prepare } from './planning.ts'
 import type { Plan } from './types.ts'
@@ -29,7 +33,12 @@ const cancelled = new Set<string>()
 const locked = new Set<string>()
 const cache = new Map<string, { until: number; data: Provider[] }>()
 const advice = new Map<string, { key: string; until: number; plan: Plan }>()
-const claims = new Map<string, { project: string; files: string[] }>()
+const claims = new Map<
+  string,
+  { project: string; files: string[]; agent: string; member?: string; cost: number }
+>()
+const editing = new Set<string>()
+const projectOf = (s: Source) => s.project || fingerprint(s)
 let timer: ReturnType<typeof setTimeout> | undefined
 let alive = false
 
@@ -40,6 +49,12 @@ export default function activate(orca: OrcaWorkerApi) {
     return data && Array.isArray(object(data).history) && Array.isArray(object(data).stats)
       ? (data as unknown as Book)
       : initialBook()
+  }
+  const gate = new LaunchGate()
+  const groups = async (s: Source) => normalizeGroups(await orca.storage.get(groupKey(projectOf(s))))
+  const checkConsent = async (s: Source, allow?: boolean) => {
+    if (allow && object(await orca.storage.get('prefs.' + fingerprint(s))).autoCheck !== true)
+      throw Error('REVIEW_REQUIRED')
   }
   const signal = () => {
     void orca.host
@@ -62,25 +77,52 @@ export default function activate(orca: OrcaWorkerApi) {
     if (expected && expected !== fingerprint(s)) throw new Error('FOCUS_CHANGED')
     return s
   }
+  const heldByOthers = (s: Source) => [...claims].filter(([k]) => k !== fingerprint(s)).map(([, c]) => c)
   const getProviders = async (s: Source, fresh = false) => {
     const key = fingerprint(s)
     const hit = cache.get(key)
-    if (!fresh && hit && hit.until > Date.now()) return hit.data
-    const data = await discover(s)
-    cache.set(key, { until: Date.now() + 90000, data })
-    if (cache.size > 12) cache.delete(cache.keys().next().value!)
-    return data
+    const cached = !fresh && hit && hit.until > Date.now()
+    const data = cached ? hit.data : await discover(s)
+    if (!cached) {
+      cache.set(key, { until: Date.now() + 90000, data })
+      if (cache.size > 12) cache.delete(cache.keys().next().value!)
+    }
+    const others = heldByOthers(s)
+    // A blocked switch should not crowd out a perfectly usable active login.
+    // The gate repeats this check immediately before any real selection.
+    const switching = selection(await groups(s))?.switching
+    const host = switching ? await cli(s.path, ['agent', 'list'], 8000).catch(() => null) : undefined
+    return data.map((a) =>
+      a.accounts
+        ? {
+            ...a,
+            unavailableForSwitch:
+              others.some((c) => c.agent === a.id) || (!!switching && hostBusy(host, a.id)),
+            accounts: a.accounts.map((row) => ({
+              ...row,
+              held: others.filter((c) => c.member === row.key).reduce((n, c) => n + c.cost, 0)
+            }))
+          }
+        : a
+    )
   }
   const report = async (s: Source, b: Book) => {
     const key = fingerprint(s)
-    if (b.run && active(b.run.phase) && s.project) {
+    if (b.run && active(b.run.phase)) {
       const files = b.run.preview.tasks.flatMap((task) => task.files)
       if (b.run.phase === 'launching' && !claims.has(key)) {
         for (const other of claims.values())
-          if (other.project === s.project && other.files.some((f) => files.includes(f)))
+          if (other.project === projectOf(s) && other.files.some((f) => files.includes(f)))
             throw new Error('BUSY')
       }
-      claims.set(key, { project: s.project, files })
+      const r = b.run.route
+      claims.set(key, {
+        project: projectOf(s),
+        files,
+        agent: r.agent,
+        member: r.account?.key,
+        cost: r.account?.estimate.cost || 0
+      })
     } else claims.delete(key)
     try {
       await orca.storage.set(recordKey(s), asJson(b))
@@ -100,6 +142,54 @@ export default function activate(orca: OrcaWorkerApi) {
   }
   const port: Port = {
     providers: (s) => getProviders(s, true),
+    verifyPolicy: async (s, p) => {
+      checkPolicy(p.policy, await groups(s))
+      await checkConsent(s, p.policy.autoCheck)
+    },
+    cleanSample: async (s, r) =>
+      !heldByOthers(s).some((c) => c.agent === r.agent) &&
+      !hostBusy(await cli(s.path, ['agent', 'list'], 8000), r.agent),
+    permit: async (s, b, send) => {
+      const run = b.run!,
+        p = run.preview
+      const others = () => heldByOthers(s).some((c) => c.agent === run.route.agent)
+      await gate.withRoute(
+        {
+          account: (args) => accountCall(s, args),
+          policies: () => groups(s),
+          host: () => cli(s.path, ['agent', 'list'], 10000),
+          refresh: () => getProviders(s, true),
+          invalidate: () => cache.clear(),
+          providerBusy: others,
+          safe: async () => {
+            await checkConsent(s, p.policy.autoCheck)
+            if (port.cancelled(run.id) || editing.has(projectOf(s))) throw Error('IN_PROGRESS')
+            const c = await port.context(s, p.plan.goal)
+            if (c.concurrent || conflict(c, p)) throw Error('BUSY')
+            if (
+              !run.checkpoint ||
+              !unchanged(c, s, run.checkpoint) ||
+              (c.incomplete && !p.context.incomplete)
+            )
+              throw Error('CHANGED')
+          },
+          changed: async () => {
+            run.switched = (run.switched || 0) + 1
+            const text =
+              (p.lang === 'ko' ? 'Orca 계정 전환 완료' : 'Orca account selected') +
+              ' · ' +
+              run.route.name +
+              ' ' +
+              run.route.account!.label
+            run.events = [...run.events.slice(-19), { at: Date.now(), text }]
+            await report(s, b)
+          }
+        },
+        run.route,
+        p.policy,
+        send
+      )
+    },
     call: (s, args) => cli(s.path, args, args[1] === 'launch' ? 50000 : 10000),
     context: async (s, goal) => {
       const rows = await all()
@@ -118,13 +208,16 @@ export default function activate(orca: OrcaWorkerApi) {
         goal
       )
       for (const [key, claim] of claims) {
-        if (key !== fingerprint(s) && claim.project === s.project)
+        if (key !== fingerprint(s) && claim.project === projectOf(s))
           ctx.overlap = [...new Set([...ctx.overlap, ...claim.files])]
       }
       ctx.incomplete = ctx.incomplete || peers.some((v) => v === null)
       return ctx
     },
-    verify: (s, ctx, p) => verify(s, ctx, p.policy.check, p.lang),
+    verify: async (s, ctx, p) => {
+      await port.verifyPolicy?.(s, p)
+      return verify(s, ctx, p.policy.check, p.lang)
+    },
     cancelled: (id) => !alive || cancelled.has(id),
     save: report
   }
@@ -182,7 +275,21 @@ export default function activate(orca: OrcaWorkerApi) {
     if (book.run && active(book.run.phase) && !running.has(key) && !locked.has(key)) {
       // A restart must not restart a writer or a project command without user action.
       book.run.pause = true
-      if (['checking', 'launching'].includes(book.run.phase)) {
+      if (book.run.phase === 'checking' && book.run.recovery === 'checkpoint' && book.run.checkpoint) {
+        book.run.phase = 'paused'
+        book.run.status =
+          book.run.preview.lang === 'ko'
+            ? '완료한 단계가 저장됐어요. 다음 작업부터 이어서 실행하세요.'
+            : 'Progress saved. Continue with the unsent step.'
+      } else if (book.run.session && ['running', 'waiting'].includes(book.run.phase)) {
+        book.run.phase = 'paused'
+        book.run.branch ??= s.branch
+        book.run.recovery = 'session'
+        book.run.status =
+          book.run.preview.lang === 'ko'
+            ? '이전 대화에 다시 연결할 수 있어요.'
+            : 'Reconnect to the existing conversation.'
+      } else {
         book.run.phase = 'unknown'
         book.run.status =
           book.run.preview.lang === 'ko'
@@ -194,9 +301,10 @@ export default function activate(orca: OrcaWorkerApi) {
     const context = await port.context(s, '')
     const planners = cliPlanners(s)
     return {
-      workspace: { label: s.label, branch: s.branch, id: key },
+      workspace: { label: s.label, branch: s.branch, id: key, contextId: s.id },
       context,
       book,
+      groups: await groups(s),
       planners,
       cli: !!binary('orca', s.path),
       providers:
@@ -208,6 +316,45 @@ export default function activate(orca: OrcaWorkerApi) {
     return getProviders(s, x.fresh === true)
   })
   on('book', async (x) => load(await focused(str(x.workspace))))
+  on('usage', async (x) => {
+    const s = await focused(str(x.workspace))
+    return cache.get(fingerprint(s))?.data || []
+  })
+  on('setGroups', async (x) => {
+    if (!x.workspace) throw Error('FOCUS_CHANGED')
+    const s = await focused(str(x.workspace)),
+      key = projectOf(s)
+    if (editing.has(key)) throw Error('IN_PROGRESS')
+    editing.add(key)
+    try {
+      return await guard(s, async () => {
+        if ([...running.values()].some((w) => projectOf(w) === key)) throw Error('ALREADY_ACTIVE')
+        const prev = await groups(s)
+        const next = normalizeGroups(x.groups)
+        if (next.revision !== prev.revision) throw Error('GROUP_CHANGED')
+        const before = selection(prev),
+          after = selection(next)
+        if (after?.switching && !isDeepStrictEqual(after, before) && x.consent !== true)
+          throw Error('SWITCH_CONSENT')
+        const rows = (cache.get(fingerprint(s))?.data || []).flatMap((v) => v.accounts || [])
+        for (const pool of next.pools) {
+          const old = prev.pools.find((p) => p.id === pool.id)
+          if (
+            pool.members.some(
+              (id) => !old?.members.includes(id) && !rows.some((r) => r.key === id && !r.duplicate)
+            )
+          )
+            throw Error('INVALID_POOL')
+        }
+        next.revision = randomUUID()
+        await orca.storage.set(groupKey(key), asJson(next))
+        advice.clear()
+        return next
+      })
+    } finally {
+      editing.delete(key)
+    }
+  })
   on('draft', async (x, signal) => {
     const s = await focused(str(x.workspace))
     if (!str(x.workspace)) throw new Error('FOCUS_CHANGED')
@@ -226,7 +373,17 @@ export default function activate(orca: OrcaWorkerApi) {
     return guard(s, async () => {
       const b = await load(s)
       if (b.run && active(b.run.phase)) throw new Error('ALREADY_ACTIVE')
-      const [context, providers] = await Promise.all([port.context(s, goal), getProviders(s)])
+      const [context, providers, config] = await Promise.all([
+        port.context(s, goal),
+        getProviders(s),
+        groups(s)
+      ])
+      if ((x.groupRevision || '') !== config.revision) throw Error('GROUP_CHANGED')
+      policy.groupRevision = config.revision
+      const group = selection(config)
+      if (group) policy.pool = group
+      if (group && mode === 'ask') throw Error('ASK_POOL')
+      await checkConsent(s, policy.autoCheck)
       const params = {
         goal,
         mode,
@@ -259,6 +416,7 @@ export default function activate(orca: OrcaWorkerApi) {
       }
       if (mode === 'ask' || mode === 'enhance') return { preview: p }
       await focused(fingerprint(s))
+      await port.verifyPolicy?.(s, p)
       b.preview = p
       await report(s, b)
       return { preview: p }
@@ -270,6 +428,18 @@ export default function activate(orca: OrcaWorkerApi) {
     return guard(s, async () => {
       const b = await load(s)
       await start(port, s, b, str(x.key, 100), x.reviewed === true)
+      return b
+    })
+  })
+  on('recover', async (x) => {
+    if (!orca.grantedCapabilities.includes('agent:launch')) throw Error('ACCESS')
+    if (!x.workspace) throw Error('FOCUS_CHANGED')
+    const s = await focused(str(x.workspace))
+    return guard(s, async () => {
+      const b = await load(s)
+      if (!b.run || b.run.id !== x.run || b.run.launches !== x.launches) throw Error('STALE_PLAN')
+      cancelled.delete(b.run.id)
+      await recover(port, s, b, b.run.id)
       return b
     })
   })
@@ -328,4 +498,5 @@ export function deactivate() {
   cache.clear()
   advice.clear()
   claims.clear()
+  editing.clear()
 }

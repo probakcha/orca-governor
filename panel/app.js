@@ -17,7 +17,11 @@ const fold = (label, inside, expanded = false) =>
   `<details${expanded ? ' open' : ''}><summary>${esc(label)}</summary>${inside}</details>`
 const tag = (s) => `<span class="tag">${esc(s)}</span>`
 const samePolicy = (a, b) =>
-  Object.keys(defaults).every((key) => JSON.stringify(a[key]) === JSON.stringify(b[key]))
+  Object.keys(defaults).every(
+    (key) =>
+      (a.autoCheck && ['check', 'verifyFirst'].includes(key)) ||
+      JSON.stringify(a[key] ?? defaults[key]) === JSON.stringify(b[key] ?? defaults[key])
+  )
 const commands = {
   diff: 'Git diff',
   node: 'node --test',
@@ -39,7 +43,8 @@ const defaults = {
   check: 'diff',
   blocked: [],
   knownOnly: false,
-  verifyFirst: false
+  verifyFirst: false,
+  autoCheck: false
 }
 let policy = { ...defaults },
   snapshot = null,
@@ -57,6 +62,27 @@ let changedTimer,
   refreshSerial = 0
 function errorText(code) {
   const map = {
+    GROUP_CHANGED: [
+      '계정 설정이 변경됐어요. 새로고침하고 다시 계획하세요.',
+      'Account settings changed. Refresh and re-plan.'
+    ],
+    INVALID_POOL: [
+      '각 그룹에 이름과 계정이 하나 이상 필요해요. 최대 12개 그룹을 만들 수 있습니다.',
+      'Give each group a name and at least one account. Up to 12 groups.'
+    ],
+    SWITCH_CONSENT: ['계정 전환을 허용하고 그룹을 저장하세요.', 'Allow switching and save the group.'],
+    REVIEW_REQUIRED: [
+      '저장된 실행 권한을 확인한 뒤 다시 계획하세요.',
+      'Check saved permissions and re-plan.'
+    ],
+    NOT_CONFIRMED: [
+      '작업 완료 기록을 확인할 수 없습니다. 원래 대화를 확인하세요.',
+      'No matching record. Check the original conversation.'
+    ],
+    ASK_POOL: [
+      '이 그룹에서는 별도 로그인인 질문 도우미가 꺼져 있어요. 계획을 이용하세요.',
+      'The external Ask helper is off for this group. Use Plan instead.'
+    ],
     NO_WORKSPACE: ['프로젝트나 폴더를 먼저 열어주세요.', 'Open a project or folder in Orca first.'],
     NOT_LOCAL: ['현재 버전은 로컬 프로젝트를 지원합니다.', 'This version supports local workspaces.'],
     NOT_PROJECT: ['프로젝트 전용 폴더를 선택하세요.', 'Select a project folder.'],
@@ -132,22 +158,30 @@ function active() {
 function updateControls() {
   const count = $('goal').value.trim().length
   $('count').textContent = count ? count.toLocaleString() + ' / 6,000' : ''
-  $('submit').disabled = $('enhance').disabled = !ready || busy || active() || count < 2
-  $('goal').readOnly = busy
+  $('submit').disabled = $('enhance').disabled = !ready || busy || !!groupEdit || active() || count < 2
+  $('options').disabled = !!groupEdit || !snapshot || busy
+  $('groups')
+    .querySelectorAll('button,select,input')
+    .forEach((a) => (a.disabled = busy || active()))
+  document
+    .querySelectorAll('[data-action="groups"],[data-action="reset"],[data-action="clear"]')
+    .forEach((a) => (a.disabled = busy || !ready || !!groupEdit || active()))
+  $('goal').readOnly = busy && !!controller
   $('attach').disabled = $('undo').disabled = busy || active()
   $('undo').hidden = !undo
-  $('reload').disabled = busy
+  $('reload').disabled = busy || !!groupEdit
   $('settings')
     .querySelectorAll('select,input')
     .forEach((a) => (a.disabled = busy || active()))
   $('work')
     .querySelectorAll('button:not([data-action="stop"])')
-    .forEach((a) => (a.disabled = busy))
+    .forEach((a) => (a.disabled = busy || !!groupEdit))
   $('modes')
     .querySelectorAll('button')
     .forEach((a) => (a.disabled = busy))
 }
 function renderBase() {
+  if (pool() && mode === 'ask') mode = 'plan'
   document.documentElement.lang = lang
   $('locale').textContent = t('EN', '한국어')
   for (const [id, title] of [
@@ -175,9 +209,10 @@ function renderBase() {
   $('cancel').textContent = t('취소', 'Cancel')
   $('modes').setAttribute('aria-label', t('실행 모드', 'Mode'))
   $('modes').innerHTML = ['ask', 'plan', 'auto']
-    .map(
-      (m, i) =>
-        `<button data-mode="${m}" aria-pressed="${mode === m}">${t(['질문', '계획', '자동'][i], ['Ask', 'Plan', 'Auto'][i])}</button>`
+    .map((m, i) =>
+      m === 'ask' && pool()
+        ? ''
+        : `<button data-mode="${m}" aria-pressed="${mode === m}">${t(['질문', '계획', '자동'][i], ['Ask', 'Plan', 'Auto'][i])}</button>`
     )
     .join('')
   $('submit').querySelector('span').textContent =
@@ -192,8 +227,8 @@ function renderBase() {
             'Review before running. Planning leaves project code untouched.'
           )
         : t(
-            '모델과 추론 수준을 자동으로 선택해요. 중요한 결정이 있을 때만 멈춥니다.',
-            'Automatically select a model and reasoning level. Pause for decisions that affect the result.'
+            '계획부터 검증까지 맡기세요. 필요한 결정만 물어볼게요.',
+            'Governor plans, runs and checks the work. You decide what matters.'
           )
   const w = snapshot?.workspace
   $('workspace').innerHTML =
@@ -205,9 +240,11 @@ function renderBase() {
   renderInventory()
   renderWork()
   renderSettings()
+  if (groupEdit) renderGroups()
   updateControls()
 }
 function plannerName() {
+  if (pool()) return t('로컬 초안 · 계정 그룹 적용', 'Local draft · group applied')
   if (policy.planner === 'local') return t('로컬 규칙', 'Local rules')
   if (policy.planner !== 'auto') return names[policy.planner] || policy.planner
   const eligible = (snapshot?.providers || []).filter(
@@ -234,26 +271,30 @@ function renderSettings() {
       ['balanced', t('균형', 'Balanced')],
       ['quality', t('품질', 'Quality')]
     ]),
-    sel('planner', t('계획 도우미', 'Planner'), [
-      ['auto', automatic[1]],
-      ['local', t('로컬 규칙', 'Local rules')],
-      ...snapshot.planners.map((id) => [id, names[id] || id])
-    ]),
+    pool()
+      ? ''
+      : sel('planner', t('계획 도우미', 'Planner'), [
+          ['auto', automatic[1]],
+          ['local', t('로컬 규칙', 'Local rules')],
+          ...snapshot.planners.map((id) => [id, names[id] || id])
+        ]),
     `<label>${t('예비 사용량 (%)', 'Reserve (%)')}<input data-setting="reserve" min="0" max="95" type="number" value="${esc(policy.reserve)}"></label>`,
     `<label>${t('최대 실행 횟수', 'Max launches')}<input data-setting="limit" min="1" max="6" type="number" value="${esc(policy.limit)}"></label>`,
-    sel(
-      'check',
-      t('로컬 검증', 'Local verification'),
-      snapshot.context.checks.map((k) => [
-        k,
-        k === 'diff'
-          ? snapshot.context.git
-            ? 'Git diff'
-            : t('에이전트 보고만', 'Agent report only')
-          : commands[k]
-      ]),
-      true
-    ),
+    policy.autoCheck
+      ? ''
+      : sel(
+          'check',
+          t('로컬 검증', 'Local verification'),
+          snapshot.context.checks.map((k) => [
+            k,
+            k === 'diff'
+              ? snapshot.context.git
+                ? 'Git diff'
+                : t('에이전트 보고만', 'Agent report only')
+              : commands[k]
+          ]),
+          true
+        ),
     sel(
       'agent',
       t('실행 에이전트', 'Execution agent'),
@@ -283,52 +324,564 @@ function renderSettings() {
         `<label class="line"><input data-provider="${esc(a.id)}" type="checkbox" ${policy.blocked.includes(a.id) ? '' : 'checked'}>${esc(a.name)}</label>`
     )
     .join('')
+  const testOptions =
+    '<label class="line space"><input type="checkbox" data-setting="autoCheck" ' +
+    (policy.autoCheck ? 'checked' : '') +
+    '>' +
+    t('이 작업 공간의 테스트 자동 선택·실행 허용', 'Allow automatic test selection and execution here') +
+    '</label>' +
+    '<p class="muted note">' +
+    t(
+      '프로젝트 코드를 실행합니다. 신뢰하는 작업 공간에서만 허용하세요.',
+      'Runs project code. Enable only in a trusted workspace.'
+    ) +
+    '</p>'
+  const verify =
+    !policy.autoCheck && policy.check !== 'diff'
+      ? '<label class="line space"><input type="checkbox" data-setting="verifyFirst" ' +
+        (policy.verifyFirst ? 'checked' : '') +
+        '>' +
+        t('버그 재현 우선 · 통과하면 실행 생략', 'Reproduce first · skip if green') +
+        '</label>'
+      : ''
+  const expanded = !!$('settings').querySelector('details[open]')
   $('settings').innerHTML =
-    `<div class="line spread"><h2>${t('실행 설정', 'Run settings')}</h2>${button('reset', t('기본값', 'Defaults'), 'bare')}</div><div class="fields">${fields}</div>
- <label class="line"><input type="checkbox" data-setting="knownOnly" ${policy.knownOnly ? 'checked' : ''}>${t('잔여량이 확인된 에이전트만 사용', 'Require known quota')}</label>
- ${policy.check !== 'diff' ? `<label class="line space"><input type="checkbox" data-setting="verifyFirst" ${policy.verifyFirst ? 'checked' : ''}>${t('버그 재현 우선 · 테스트가 통과하면 실행 생략', 'Reproduce first · skip if tests pass')}</label>` : ''}
- ${fold(t('사용할 에이전트', 'Allowed agents'), pick)}
- <p class="muted note">${t('예비분은 새 실행 전에 확인합니다. 실행 횟수는 계획 요청을 제외한 단계와 재시도를 합산해요.', 'Reserve applies before launch. The limit includes steps and retries, excluding planning calls.')}</p>
- <p class="muted note">${t('계획용 CLI는 시스템 로그인과 기본 모델을 사용합니다. Orca 계정과 다를 수 있어요.', 'Planner CLIs use their own login and model defaults, which may differ from Orca.')}</p>
- <div class="line wrap spread">${button('clear', askDelete ? t('삭제 확인', 'Confirm clear') : t('저장된 기록 지우기', 'Clear local history'), 'bare danger')}${button('close', t('닫기', 'Done'))}</div>`
+    '<div class="line spread"><h2>' +
+    t('실행 설정', 'Settings') +
+    '</h2>' +
+    button('close', t('닫기', 'Done'), 'bare') +
+    '</div>' +
+    '<div class="line wrap spread space"><span class="clip">' +
+    esc(groupName()) +
+    '</span>' +
+    button('groups', t('계정 관리', 'Manage accounts')) +
+    '</div>' +
+    testOptions +
+    fold(
+      t('모델·한도·검증 설정', 'Models, limits & verification'),
+      '<div class="fields">' +
+        fields +
+        '</div>' +
+        verify +
+        '<label class="line"><input type="checkbox" data-setting="knownOnly" ' +
+        (policy.knownOnly ? 'checked' : '') +
+        '>' +
+        t('잔여량이 확인된 에이전트만 사용', 'Require known quota') +
+        '</label>' +
+        '<p class="muted note">' +
+        t(
+          '실행 한도에는 재시도를 포함합니다. 예비분은 새 작업을 보내기 전에 검사합니다.',
+          'Retries count toward the limit. The reserve is checked before launch.'
+        ) +
+        '</p>' +
+        (pool()
+          ? ''
+          : '<p class="muted note">' +
+            t(
+              '계획용 CLI는 Orca와 다른 시스템 로그인을 사용할 수 있어요.',
+              'The planner CLI may use a separate system login.'
+            ) +
+            '</p>') +
+        fold(t('사용할 에이전트', 'Allowed agents'), pick),
+      expanded
+    ) +
+    '<div class="line wrap spread section">' +
+    button(
+      'clear',
+      askDelete ? t('삭제 확인', 'Confirm clear') : t('저장된 기록 지우기', 'Clear history'),
+      'bare danger'
+    ) +
+    button('reset', t('실행 기본값', 'Reset preferences'), 'bare') +
+    '</div>'
 }
 function meter(value, warn = false) {
   return `<div class="meter ${value === null ? 'unknown' : ''}"><i class="${warn ? 'warn' : ''}" style="width:${Number.isFinite(value) ? Math.max(0, Math.min(100, value)) : 0}%"></i></div>`
 }
+const emptyGroups = () => ({ pools: [], selected: '', revision: '' })
+let groupEdit = null
+const pool = () => snapshot?.groups?.pools.find((p) => p.id === snapshot.groups.selected)
+const accounts = () =>
+  (snapshot?.providers || []).flatMap((a) =>
+    (a.accounts || []).map((row) => ({ ...row, provider: a.name, id: a.id }))
+  )
+const groupName = () => pool()?.name || t('현재 계정', 'Current logins')
+const strategies = () => [
+  ['auto', t('자동 · 작업에 맞게', 'Auto · adapt to the task')],
+  ['economy', t('절약 · 초기화 임박 순', 'Economy · nearest reset')],
+  ['balanced', t('균형 · 잔여량이 많은 순', 'Balance · most remaining')],
+  ['performance', t('성능 · 작업 여유와 속도', 'Performance · headroom & speed')],
+  ['priority', t('지정한 순서', 'Priority order')],
+  ['reserve', t('예비분 보존', 'Protect reserves')],
+  ['custom', t('직접 정한 규칙', 'Custom rules')]
+]
+const rules = () => [
+  ['reset', t('한도 초기화가 가까운 순', 'Soonest limiting reset')],
+  ['weekly', t('주간 초기화가 가까운 순', 'Soonest weekly reset')],
+  ['remaining', t('잔여량이 많은 순', 'Most remaining')],
+  ['session', t('단기 한도만 있는 계정 우선', 'Short window only first')],
+  ['active', t('현재 계정 우선', 'Prefer active')],
+  ['order', t('내가 정한 순서', 'My order')]
+]
+const optionList = (choices, selected) =>
+  choices
+    .map(
+      ([key, label]) =>
+        '<option value="' +
+        esc(key) +
+        '" ' +
+        (key === selected ? 'selected' : '') +
+        '>' +
+        esc(label) +
+        '</option>'
+    )
+    .join('')
+const dateTime = (ms) =>
+  ms
+    ? new Date(ms).toLocaleString(lang === 'ko' ? 'ko-KR' : 'en-US', {
+        month: 'short',
+        day: 'numeric',
+        hour: '2-digit',
+        minute: '2-digit'
+      })
+    : ''
+function accountCard(row, suggested) {
+  const limit = Math.max(policy.reserve, pool()?.floors[row.key] || 0)
+  const disabled = !!(
+    row.unavailable ||
+    policy.blocked.includes(row.id) ||
+    (pool() && !pool().members.includes(row.key))
+  )
+  const badge = row.duplicate
+    ? t('중복', 'Duplicate')
+    : disabled
+      ? t('제외', 'Off')
+      : row.active
+        ? t('사용 중', 'Active')
+        : row.key === suggested
+          ? t('추천', 'Suggested')
+          : ''
+  const title =
+    '<div class="line spread wrap"><b>' +
+    esc(row.provider) +
+    ' <span class="muted">' +
+    esc(row.label) +
+    '</span></b>' +
+    (badge ? tag(badge) : '') +
+    '</div>'
+  const labels = {
+    session: t('세션', 'Session'),
+    weekly: t('주간', 'Weekly'),
+    monthly: t('월간', 'Monthly')
+  }
+  const windows = ['session', 'weekly', 'monthly']
+    .map((k) => row.windows.find((w) => w.name === k))
+    .filter(Boolean)
+    .map(
+      (w) =>
+        '<div class="window"><span>' +
+        labels[w.name] +
+        '</span>' +
+        meter(w.left, w.left <= limit) +
+        '<span class="num">' +
+        w.left +
+        '%</span></div>' +
+        (w.reset
+          ? '<small class="when">' + t('초기화 ', 'Resets ') + esc(dateTime(w.reset)) + '</small>'
+          : '')
+    )
+    .join('')
+  return (
+    '<details class="account"><summary>' +
+    title +
+    '<span class="num">' +
+    (row.remaining === null ? '—' : row.remaining + '%') +
+    '</span></summary>' +
+    (windows || '<small>' + t('최신 사용량을 확인할 수 없어요.', 'No current reading.') + '</small>') +
+    '<div class="line spread wrap"><small>' +
+    t('예비 ', 'Reserve ') +
+    esc(limit) +
+    '%' +
+    (row.held ? ' · ' + t('작업 중 ', 'In flight ') + esc(row.held) + '%p' : '') +
+    '</small><small>' +
+    esc(row.updated ? dateTime(row.updated) + t(' 기준', ' observed') : '') +
+    '</small></div></details>'
+  )
+}
 function renderInventory() {
+  const el = $('inventory')
   if (!snapshot) {
-    $('inventory').hidden = true
+    el.hidden = true
+    el.innerHTML = ''
     return
   }
-  $('inventory').hidden = false
-  let html = `<div class="line spread"><h2>${t('남은 사용량', 'Remaining quota')}</h2><small>${t('예비', 'Reserve')} ${esc(policy.reserve)}%</small></div>`
+  el.hidden = false
+  const rows = accounts()
+  const c = snapshot.context
+  const open = !!el.querySelector(':scope > details:first-child[open]')
+  let inside = ''
   if (!ready)
-    html += `<p class="muted note">${t('Orca에서 모델을 확인하고 있어요…', 'Checking Orca models…')}</p>`
+    inside = '<p class="muted note">' + t('사용량을 확인하고 있어요…', 'Reading quota…') + '</p>'
   else if (!snapshot.providers.length)
-    html += msg(
+    inside = msg(
       t(
-        'Orca CLI에서 사용 가능한 에이전트를 찾지 못했어요. 새로고침하거나 설치 상태를 확인하세요.',
-        'No agents were returned by the Orca CLI. Refresh or check installation.'
+        '에이전트를 찾을 수 없어요. Orca 설치와 로그인을 확인하세요.',
+        'No agents found. Check installation and sign-in in Orca.'
       )
     )
   for (const a of snapshot.providers) {
-    const off = a.unavailable || policy.blocked.includes(a.id)
-    const q = off ? null : a.remaining
-    html += `<div class="provider" title="${esc(a.models.length + ' ' + t('개 모델', 'models') + (a.reset ? ' · ' + new Date(a.reset).toLocaleString() : ''))}"><span class="clip">${esc(a.name)}</span>${meter(q, q !== null && q <= policy.reserve)}<div class="num">${off ? t('제외', 'Off') : q === null ? t('미확인', 'N/A') : q + '%'}</div></div>`
+    const selected = rows.filter((v) => v.id === a.id)
+    if (selected.length) {
+      const current = selected.find((v) => v.active)
+      const alt = selected
+        .filter(
+          (row) =>
+            !row.unavailable &&
+            row.canSwitch &&
+            !row.active &&
+            (!pool() || pool().members.includes(row.key)) &&
+            row.remaining > Math.max(policy.reserve, pool()?.floors[row.key] || 0)
+        )
+        .sort((a, b) => b.remaining - a.remaining)[0]
+      const suggested =
+        current &&
+        current.remaining !== null &&
+        current.remaining <= Math.max(policy.reserve, pool()?.floors[current.key] || 0) + 5
+          ? alt?.key
+          : ''
+      inside += selected.map((v) => accountCard(v, suggested)).join('')
+    } else {
+      const off = a.unavailable || policy.blocked.includes(a.id) || !!pool()
+      const q = off ? null : a.remaining
+      inside +=
+        '<div class="provider"><span class="clip">' +
+        esc(a.name) +
+        '</span>' +
+        meter(q, q !== null && q <= policy.reserve) +
+        '<span class="num">' +
+        (off ? t('제외', 'Off') : q === null ? t('미확인', 'N/A') : q + '%') +
+        '</span></div>'
+    }
   }
-  const c = snapshot.context
-  html += `<div class="line spread space wrap"><small>${esc(plannerName())} · ${t('계획', 'Planner')}</small><small>${t('최대 ', 'Up to ')}${esc(policy.limit)}${t('회 실행', ' launches')}</small></div>`
-  if (c.stack.length || c.dirty.length || c.hints.length) {
-    html += fold(
+
+  const details = t('계정과 사용량', 'Accounts & usage') + (rows.length ? ' · ' + rows.length : '')
+  el.innerHTML = fold(
+    details,
+    '<div class="line spread wrap space"><small>' +
+      esc(groupName()) +
+      (pool()?.switching ? ' · ' + t('자동 전환', 'Auto-switch') : '') +
+      '</small>' +
+      (rows.length ? button('groups', t('계정 관리', 'Manage accounts'), 'bare') : '') +
+      '</div>' +
+      (rows.length
+        ? '<p class="muted note">' +
+          t(
+            '잔여량이 가장 적은 구간을 표시해요. 계정을 눌러 자세히 보세요.',
+            'Shows the tightest remaining limit. Select a login for details.'
+          ) +
+          '</p>'
+        : '') +
+      inside,
+    open
+  )
+  if (c.stack.length || c.dirty.length || c.hints.length)
+    el.innerHTML += fold(
       t('프로젝트 정보', 'Project context'),
-      `<div class="tags">${[...c.stack, ...c.hints].map(tag).join('')}</div><p class="muted note">${t('기존 변경 파일', 'Existing changes')} · ${c.dirty.length}</p>`
+      '<div class="tags">' +
+        [...c.stack, ...c.hints].map(tag).join('') +
+        '</div><p class="muted note">' +
+        t('기존 변경 파일', 'Existing changes') +
+        ' · ' +
+        c.dirty.length +
+        '</p>'
     )
+}
+function beginGroups() {
+  groupEdit = JSON.parse(JSON.stringify(snapshot.groups || emptyGroups()))
+  $('settings').hidden = true
+  $('options').setAttribute('aria-expanded', 'false')
+  renderGroups()
+  $('groups').scrollIntoView?.({ block: 'nearest' })
+}
+function endGroups() {
+  groupEdit = null
+  $('groups').innerHTML = ''
+  $('groups').hidden = true
+  $('composer').hidden = !!active()
+  updateControls()
+}
+const pickedGroup = () => groupEdit.pools.find((p) => p.id === groupEdit.selected)
+function renderGroups() {
+  if (!groupEdit) return
+  const box = $('groups'),
+    group = pickedGroup()
+  box.hidden = false
+  $('composer').hidden = true
+  const choices = [
+    ['', t('현재 계정 유지', 'Use current logins')],
+    ...groupEdit.pools.map((p) => [p.id, p.name])
+  ]
+  let html =
+    '<div class="line spread wrap"><h2>' +
+    t('프로젝트 계정', 'Project accounts') +
+    '</h2>' +
+    button('group-add', t('그룹 추가', 'New group'), 'bare') +
+    '</div>' +
+    '<label class="space">' +
+    t('사용할 그룹', 'Use group') +
+    '<select data-group="selected">' +
+    optionList(choices, groupEdit.selected) +
+    '</select></label>'
+  if (group) {
+    const rows = accounts().filter((r) => !r.duplicate)
+    const byKey = (key) => rows.find((a) => a.key === key)
+    const member = (key) => {
+      const a = byKey(key)
+      const caption = a
+        ? a.provider + ' ' + a.label + (a.active ? t(' · 사용 중', ' · Active') : '')
+        : t('연결 끊김', 'Disconnected') + ' #' + key.slice(0, 4)
+      const checked = group.members.includes(key)
+      return (
+        '<label class="line member"><input type="checkbox" data-member="' +
+        esc(key) +
+        '" ' +
+        (checked ? 'checked' : '') +
+        '><span>' +
+        esc(caption) +
+        '</span><small>' +
+        (a?.remaining != null ? esc(a.remaining) + '%' : '—') +
+        '</small></label>'
+      )
+    }
+    const order = group.members
+      .map((key, i) => {
+        const a = byKey(key)
+        return (
+          '<div class="quotaRow"><span>' +
+          esc(a ? a.provider + ' ' + a.label : '#' + key.slice(0, 4)) +
+          '</span>' +
+          '<input aria-label="' +
+          esc(t('예비 사용량', 'Reserve') + ' ' + (a?.label || key.slice(0, 4))) +
+          '" data-floor="' +
+          esc(key) +
+          '" type="number" min="0" max="95" placeholder="' +
+          policy.reserve +
+          '" value="' +
+          esc(group.floors[key] ?? '') +
+          '">' +
+          (i
+            ? '<button class="bare" data-action="move-' +
+              i +
+              '" aria-label="' +
+              esc(t('위로 이동', 'Move up') + ' ' + (a?.label || i)) +
+              '">↑</button>'
+            : '') +
+          '</div>'
+        )
+      })
+      .join('')
+    const priorities =
+      group.strategy === 'custom'
+        ? '<p class="muted note">' +
+          t('같은 조건이면 다음 규칙을 적용합니다.', 'Resolve ties with the next rule.') +
+          '</p>' +
+          [0, 1, 2]
+            .map(
+              (i) =>
+                '<label class="space">' +
+                t('규칙 ', 'Rule ') +
+                (i + 1) +
+                '<select data-rule="' +
+                i +
+                '">' +
+                optionList([['', t('없음', 'None')], ...rules()], group.rules[i] || '') +
+                '</select></label>'
+            )
+            .join('')
+        : ''
+    html +=
+      '<label>' +
+      t('그룹 이름', 'Group name') +
+      '<input type="text" data-group="name" maxlength="40" value="' +
+      esc(group.name) +
+      '"></label>' +
+      '<p class="muted note">' +
+      t(
+        '이 프로젝트의 목표와 코드를 공유할 수 있는 계정만 선택하세요. 같은 프로젝트의 워크트리에 함께 적용됩니다.',
+        'Choose only accounts allowed to process this project. This applies across its worktrees.'
+      ) +
+      '</p>' +
+      [...new Set([...rows.map((a) => a.key), ...group.members])].map(member).join('') +
+      '<label class="line space"><input type="checkbox" data-group="switching" ' +
+      (group.switching ? 'checked' : '') +
+      '>' +
+      t('자동 계정 전환', 'Switch accounts automatically') +
+      '</label>' +
+      (group.switching
+        ? msg(
+            t(
+              'Codex·Claude의 이 기기 기본 계정도 바뀌며, 다른 대화의 다음 메시지에 영향을 줄 수 있습니다. 현재 계정도 그룹에 포함하세요.',
+              'Switching Codex or Claude changes the login on this machine. Other chats may use it on their next turn. Include the current login.'
+            )
+          )
+        : '') +
+      (group.switching
+        ? '<label>' +
+          t('전환 방식', 'Strategy') +
+          '<select data-group="strategy">' +
+          optionList(strategies(), group.strategy) +
+          '</select></label>' +
+          priorities
+        : '') +
+      (order
+        ? fold(
+            t('계정 순서와 예비 사용량 (%)', 'Order & reserve (%)'),
+            '<p class="muted note">' +
+              t(
+                '공통 예비분보다 높은 값만 적용됩니다.',
+                'Only reserves above the shared minimum take effect.'
+              ) +
+              '</p>' +
+              order,
+            group.strategy === 'priority' || group.strategy === 'reserve'
+          )
+        : '') +
+      '<p class="muted note">' +
+      t(
+        '그룹을 쓰면 별도 시스템 로그인 대신 기기에서 초안을 만들고, 선택한 계정의 에이전트가 구체화합니다. Antigravity는 현재 계정만 지원합니다.',
+        'With a group, draft locally and let the selected agent refine the work. Antigravity uses the active login only.'
+      ) +
+      '</p>' +
+      button('group-remove', t('그룹 삭제', 'Delete group'), 'bare danger')
+  } else
+    html +=
+      '<p class="muted note">' +
+      t(
+        'Orca에 로그인된 현재 계정으로 작업합니다. 그룹을 만들면 사용할 계정과 전환 방식을 지정할 수 있어요.',
+        'Use the current Orca logins. Create a group to restrict accounts or allow automatic switching.'
+      ) +
+      '</p>'
+  box.innerHTML =
+    html +
+    '<div class="line end wrap section">' +
+    button('group-cancel', t('취소', 'Cancel'), 'bare') +
+    button(
+      'group-save',
+      group?.switching ? t('전환 허용 및 저장', 'Allow switching & save') : t('적용', 'Apply'),
+      'primary'
+    ) +
+    '</div>'
+  updateControls()
+}
+async function groupAction(a) {
+  if (a === 'groups') {
+    beginGroups()
+    return
   }
-  $('inventory').innerHTML = html
+  if (!groupEdit) return
+  const g = pickedGroup()
+  if (a === 'group-cancel') {
+    endGroups()
+    return
+  }
+  if (a === 'group-add') {
+    if (groupEdit.pools.length >= 12) throw Error('INVALID_POOL')
+    const id = 'g' + Date.now().toString(36)
+    groupEdit.pools.push({
+      id,
+      name: t('내 그룹 ', 'My group ') + (groupEdit.pools.length + 1),
+      members: [],
+      floors: {},
+      strategy: 'auto',
+      switching: false,
+      rules: ['reset', 'remaining', 'order']
+    })
+    groupEdit.selected = id
+  } else if (a === 'group-remove' && g) {
+    groupEdit.pools = groupEdit.pools.filter((p) => p.id !== g.id)
+    groupEdit.selected = ''
+  } else if (a.startsWith('move-') && g) {
+    const i = Number(a.slice(5))
+    if (i > 0 && i < g.members.length) g.members.splice(i - 1, 0, g.members.splice(i, 1)[0])
+    renderGroups()
+    const d = $('groups').querySelector('details')
+    if (d) d.open = true
+    return
+  } else if (a === 'group-save') {
+    if (groupEdit.pools.some((p) => !p.name.trim() || !p.members.length)) throw Error('INVALID_POOL')
+    setBusy(t('계정 설정 저장 중', 'Saving preferences'))
+    const w = snapshot.workspace.id
+    const saved = await request('setGroups', { groups: groupEdit, consent: !!g?.switching })
+    if (snapshot?.workspace.id !== w) return
+    snapshot.groups = saved
+    endGroups()
+    if (book.preview) {
+      await request('clear', { history: false })
+      book.preview = null
+    }
+    renderBase()
+    return
+  }
+  renderGroups()
+}
+$('groups').oninput = (e) => {
+  const el = e.target
+  if (el.dataset.group === 'name') pickedGroup().name = el.value
+}
+$('groups').onchange = (e) => {
+  const field = e.target,
+    { group, member, floor, rule } = field.dataset
+  const g = pickedGroup()
+  if (group === 'name') return
+  if (group === 'selected') groupEdit.selected = field.value
+  else if (group === 'switching') g.switching = field.checked
+  else if (group === 'strategy') g.strategy = field.value
+  else if (member) {
+    g.members = g.members.filter((k) => k !== member)
+    if (field.checked) g.members.push(member)
+    else delete g.floors[member]
+  } else if (floor) {
+    if (field.value === '') delete g.floors[floor]
+    else {
+      g.floors[floor] = Math.min(95, Math.max(0, Math.round(+field.value)))
+      field.value = g.floors[floor]
+    }
+    return
+  } else if (rule != null) {
+    g.rules[+rule] = field.value
+    g.rules = [...new Set(g.rules.filter(Boolean))]
+  }
+  renderGroups()
 }
 function drawRoute(r) {
   if (!r) return msg(t('경로 없음', 'No route'), true)
-  return `<div class="tags">${[r.name, r.model || t('기본 모델', 'Default model'), r.effort].filter(Boolean).map(tag).join('')}</div><small>${esc(r.reason)}</small>`
+  const a = r.account,
+    e = a?.estimate
+  const forecast = e
+    ? [
+        e.samples >= 3
+          ? t('관측 ' + e.samples + '건 기준', 'Based on ' + e.samples + ' observations')
+          : t('난이도 기준', 'Complexity estimate'),
+        t('예상 약 ', 'About ') + e.cost + t('%p', ' pp'),
+        e.seconds
+          ? t('평균 ' + Math.ceil(e.seconds / 60) + '분', 'Avg ' + Math.ceil(e.seconds / 60) + ' min')
+          : ''
+      ]
+        .filter(Boolean)
+        .join(' · ')
+    : ''
+  const detail = [r.reason, a?.change ? t('선택 계정으로 전환', 'Account switch') : '', forecast]
+    .filter(Boolean)
+    .join(' · ')
+  return (
+    '<div class="tags">' +
+    [r.name, a?.label, r.model || t('기본 모델', 'Default model'), r.effort]
+      .filter(Boolean)
+      .map(tag)
+      .join('') +
+    '</div><small>' +
+    esc(detail) +
+    '</small>'
+  )
 }
 function tasks(p, done = 0) {
   return p.tasks
@@ -380,10 +933,35 @@ function renderRun(r) {
         `<div class="log"><span class="stamp">${new Date(e.at).toLocaleTimeString()}</span>${esc(e.text)}</div>`
     )
     .join('')
+  const canResume =
+    !active() &&
+    !book.preview &&
+    r.recovery &&
+    (r.recovery === 'session' || (r.checkpoint && p.context.git && r.launches < p.policy.limit))
+  const resume = canResume
+    ? button(
+        'recover',
+        r.recovery === 'session' ? t('기존 대화 연결', 'Reconnect') : t('이어서 실행', 'Continue'),
+        'primary'
+      )
+    : ''
+  const pt = r.checkpoint
+  const checkpoint = pt
+    ? fold(
+        t('저장된 작업', 'Saved progress'),
+        '<p class="note">' +
+          esc([dateTime(pt.at), pt.branch, pt.revision.slice(0, 8)].filter(Boolean).join(' · ')) +
+          '</p>' +
+          (pt.dirty.length ? items(pt.dirty.slice(0, 35)) : '') +
+          (pt.next < p.tasks.length
+            ? '<p>' + esc(t('다음 단계 · ', 'Next · ') + p.tasks[pt.next].title) + '</p>'
+            : '')
+      )
+    : ''
   const evidence = r.results
     .map(
       (v) =>
-        `<div class="section"><h3>${v.number} · ${esc(v.route.name)} · ${esc(v.outcome)}</h3><p class="pre note">${esc(v.summary)}</p><small>${t('에이전트 보고', 'Agent report')}</small>${items(v.claims)}${v.evidence.map((e) => `<div class="log ${e.ok ? 'good' : 'bad'}">${e.ok ? '✓' : '×'} ${esc(e.name)} · ${esc(e.info)}</div>`).join('')}</div>`
+        `<div class="section"><h3>${v.number} · ${esc(v.route.name)} · ${esc(v.outcome)}</h3><p class="pre note">${esc(v.summary)}</p>${v.decisions?.length ? items(v.decisions) : ''}${v.next ? '<p class="note">' + esc(v.next) + '</p>' : ''}${v.observed ? '<small>' + esc(t('관측된 사용량 변화 ', 'Observed quota change ') + v.observed + '%p') + '</small><br>' : ''}<small>${t('에이전트 보고', 'Agent report')}</small>${items(v.claims)}${v.evidence.map((e) => `<div class="log ${e.ok ? 'good' : 'bad'}">${e.ok ? '✓' : '×'} ${esc(e.name)} · ${esc(e.info)}</div>`).join('')}</div>`
     )
     .join('')
   return `<div class="box"><div class="line spread"><span class="status">${t(...titles[r.phase])}</span><small>${r.launches} / ${p.policy.limit} ${t('회 실행', 'launches')}</small></div>
@@ -391,16 +969,16 @@ function renderRun(r) {
  <div class="runmeter">${meter((n / p.tasks.length) * 100)}</div>
  <h3>${r.index + 1} / ${p.tasks.length} · ${esc(p.tasks[r.index].title)}</h3>${drawRoute(r.route)}
  <p class="note">${esc(r.status)}</p>
- ${evidence}${fold(t('단계와 완료 조건', 'Steps & acceptance'), tasks(p, n) + items(p.plan.acceptance))}
+ ${evidence ? fold(t('결과와 검증', 'Evidence'), evidence, !active() && !canResume) : ''}${checkpoint}${fold(t('단계와 완료 조건', 'Steps & acceptance'), tasks(p, n) + items(p.plan.acceptance))}
  ${fold(t('실행 기록', 'Activity'), log + `<small>${esc(r.session || r.handle)}</small>`)}
  <div class="line wrap end section">${button('report', t('보고서 저장', 'Save report'), 'bare')}
- ${active() ? button('stop', t('후속 실행 중단', 'Stop queue'), 'danger') : (r.session ? button('answer', t('응답 확인', 'Read reply')) : '') + button('again', t('목표 불러오기', 'Reuse goal'))}</div>
+ ${active() ? button('stop', t('후속 실행 중단', 'Stop queue'), 'danger') : (r.session ? button('answer', t('응답 확인', 'Read reply')) : '') + button('again', t('목표 불러오기', 'Reuse goal'), 'bare') + resume}</div>
  ${active() ? `<p class="muted note">${t('현재 에이전트는 Orca 대화에서 중지할 수 있어요.', 'Stop the current agent in its Orca chat.')}</p>` : ''}</div>`
 }
 function renderWork() {
   const current = book.preview
   const r = book.run
-  $('composer').hidden = !!active()
+  $('composer').hidden = !!active() || !!groupEdit
   $('work').innerHTML =
     (current ? renderPreview(current) : '') +
     (r ? (current ? fold(t('이전 실행', 'Previous run'), renderRun(r)) : renderRun(r)) : '')
@@ -411,6 +989,7 @@ function renderWork() {
     )
     .join('')
   const metrics = (book.stats || [])
+    .filter((a) => a.counts > 0)
     .map(
       (a) =>
         `<p class="log">${esc(a.key.split('|').filter(Boolean).join(' · '))} · ${a.passed}/${a.counts}</p>`
@@ -455,13 +1034,18 @@ async function refresh(fresh = false) {
     const s = await request('overview', { fast: true })
     if (id !== epoch) return
     if (s.workspace.id !== snapshot?.workspace.id) {
+      endGroups()
       $('goal').value = s.book.preview?.plan.goal || ''
       askDelete = false
       undo = ''
       showExtra()
       transient = null
-      policy = { ...defaults, ...(await bridge.storage.get('prefs.' + s.workspace.id)) }
+      const prefs = await bridge.storage.get('prefs.' + s.workspace.id)
+      if (id !== epoch) return
+      policy = { ...defaults, ...prefs }
     }
+    s.groups ||= emptyGroups()
+    if (s.workspace.contextId) workspaceEventId = s.workspace.contextId
     snapshot = s
     book = s.book
     renderBase()
@@ -487,17 +1071,34 @@ async function readBook() {
   const b = await request('book')
   if (id === refreshSerial && w === snapshot?.workspace.id) {
     if (b.preview && !$('goal').value.trim() && !busy) $('goal').value = b.preview.plan.goal
+    const changed = book?.run?.changed !== b.run?.changed
     book = b
     renderWork()
+    if (changed) {
+      const providers = await request('usage')
+      if (w === snapshot?.workspace.id && id === refreshSerial && providers?.length) {
+        snapshot.providers = providers
+        renderInventory()
+        updateControls()
+      }
+    }
   }
 }
 async function runPreview(p, reviewed) {
-  if (reviewed && (effectiveGoal() !== p.plan.goal || !samePolicy(policy, p.policy))) {
+  if (
+    reviewed &&
+    (effectiveGoal() !== p.plan.goal ||
+      !samePolicy(policy, p.policy) ||
+      (snapshot.groups?.revision || '') !== (p.policy.groupRevision || ''))
+  ) {
     // Never send a draft with different text or execution settings.
     return compose('plan')
   }
   setBusy(t('경로와 예비 사용량 재확인 중', 'Rechecking route and reserve'))
-  book = await request('start', { key: p.key, reviewed })
+  const before = snapshot.workspace.id
+  const received = await request('start', { key: p.key, reviewed })
+  if (before !== snapshot?.workspace.id) return
+  book = received
   renderWork()
 }
 function effectiveGoal() {
@@ -513,7 +1114,11 @@ async function compose(type) {
   showExtra()
   controller = new AbortController()
   setBusy(t('요청을 분석하고 있어요', 'Analyzing the request'), true)
-  const { preview: p } = await request('draft', { mode: type, lang, goal, policy }, controller.signal)
+  const { preview: p } = await request(
+    'draft',
+    { mode: type, lang, goal, policy, groupRevision: snapshot.groups?.revision || '' },
+    controller.signal
+  )
   if (id !== epoch || controller.signal.aborted) return
   if (type === 'ask') {
     showExtra(t('답변', 'Answer'), p.plan.answer)
@@ -545,6 +1150,16 @@ async function exportFile(r) {
     p.plan.goal,
     '## ' + t('요구사항', 'Brief'),
     p.plan.brief,
+    ...p.tasks
+      .filter((v) => v.route?.account)
+      .map((v) =>
+        [
+          v.title,
+          v.route.account.label,
+          v.route.reason,
+          t('예상 사용량 ', 'Estimated usage ') + v.route.account.estimate.cost + '%p'
+        ].join(' · ')
+      ),
     '## ' + t('단계', 'Steps'),
     ...p.tasks.map(
       (x, i) =>
@@ -558,10 +1173,21 @@ async function exportFile(r) {
       '## ' + t('실행 기록', 'Evidence'),
       r.phase,
       r.status,
+      ...(r.checkpoint
+        ? [
+            t('저장된 작업', 'Saved work'),
+            r.checkpoint.revision,
+            ...r.checkpoint.dirty.map((x) => '- ' + x),
+            ...p.tasks.slice(r.checkpoint.next).map((v) => t('남은 작업 · ', 'Remaining · ') + v.title)
+          ]
+        : []),
+      ...r.events.map((v) => new Date(v.at).toISOString() + ' ' + v.text),
       ...r.results.map((v) =>
         [
           v.number + '. ' + v.summary,
           ...v.claims,
+          ...(v.decisions || []),
+          v.next || '',
           ...v.evidence.map((e) => `${e.ok ? 'PASS' : 'FAIL'} ${e.name} ${e.info}`)
         ].join('\n')
       )
@@ -582,7 +1208,19 @@ function toggleSettings() {
   $('options').setAttribute('aria-expanded', String(!$('settings').hidden))
 }
 async function action(a) {
+  if (a === 'groups' || a.startsWith('group-') || a.startsWith('move-')) return groupAction(a)
   switch (a) {
+    case 'recover': {
+      const r = book.run,
+        w = snapshot.workspace.id
+      setBusy(t('저장한 작업 확인 중', 'Checking saved work'))
+      const next = await request('recover', { run: r.id, launches: r.launches })
+      if (w === snapshot?.workspace.id) {
+        book = next
+        renderWork()
+      }
+      break
+    }
     case 'dismiss':
       showExtra()
       break
@@ -661,7 +1299,8 @@ document.addEventListener('click', (event) => {
   const btn = event.target.closest('button')
   if (!btn || btn.disabled) return
   const a = btn.dataset.action
-  if (a) void handle(() => action(a))
+  if (a === 'stop' && busy) void action(a).catch(error)
+  else if (a) void handle(() => action(a))
   else if (btn.dataset.mode) {
     mode = btn.dataset.mode
     renderBase()
@@ -720,7 +1359,7 @@ $('settings').onchange = (e) =>
       policy.effort = ''
     }
     if (k === 'model') policy.effort = ''
-    if (k === 'check') policy.verifyFirst = false
+    if (k === 'check' || k === 'autoCheck') policy.verifyFirst = false
     if (provider)
       policy.blocked = field.checked
         ? policy.blocked.filter((v) => v !== provider)
@@ -739,6 +1378,10 @@ bridge.on('workspace.changed', (event) => {
     ++epoch
     snapshot = null
     book = {}
+    endGroups()
+    $('settings').hidden = true
+    $('settings').innerHTML = ''
+    $('options').setAttribute('aria-expanded', 'false')
     $('goal').value = ''
     undo = ''
     showExtra()

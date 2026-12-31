@@ -4,6 +4,8 @@ import type { Context, Preview, Book, Run, Phase, Evidence, Provider, Route, Sou
 import { parseResult, taskPrompt } from './planning.ts'
 import { routeFor, metricKey } from './router.ts'
 import { launchArgs, receipt, redact } from './local.ts'
+import { canRun, observe, rememberCost } from './allocation.ts'
+import type { Checkpoint } from './types.ts'
 
 export type Port = {
   context: (s: Source, goal: string) => Promise<Context>
@@ -12,6 +14,9 @@ export type Port = {
   verify: (s: Source, c: Context, p: Preview) => Promise<Evidence[]>
   save: (s: Source, b: Book) => Promise<void>
   cancelled: (id: string) => boolean
+  permit?: (s: Source, b: Book, send: () => Promise<void>) => Promise<void>
+  verifyPolicy?: (s: Source, p: Preview) => Promise<void>
+  cleanSample?: (s: Source, r: Route) => Promise<boolean>
 }
 function note(r: Run, phase: Phase, ko: string, en: string) {
   r.phase = phase
@@ -23,7 +28,10 @@ function note(r: Run, phase: Phase, ko: string, en: string) {
   }
 }
 export const sameRoute = (a: Route, b: Route) =>
-  a.agent === b.agent && a.model === b.model && a.effort === b.effort
+  a.agent === b.agent &&
+  a.model === b.model &&
+  a.effort === b.effort &&
+  a.account?.key === b.account?.key
 function begin(book: Book, p: Preview) {
   if (book.run) {
     if (active(book.run.phase)) throw new Error('ALREADY_ACTIVE')
@@ -83,24 +91,99 @@ export function matchSnapshot(c: Context, p: Preview) {
   )
 }
 function available(r: Route, catalog: Provider[], p: Preview) {
-  const agent = catalog.find((a) => a.id === r.agent)
-  if (!agent || agent.unavailable || p.policy.blocked.includes(r.agent)) return false
-  const m = agent.models.find((x) => x.id === r.model)
-  if (r.model && !m) return false
-  if (r.effort && !m?.efforts.includes(r.effort)) return false
-  const left = m?.remaining ?? agent.remaining
-  if (left === null) return r.remaining === null && !p.policy.knownOnly
-  return left > p.policy.reserve
+  return canRun(r, catalog, p.policy)
+}
+export function snapshot(c: Context, s: Source, next: number, retry = false): Checkpoint {
+  return {
+    branch: s.branch,
+    revision: c.revision,
+    stamp: c.dirtyStamp || '',
+    dirty: c.dirty,
+    at: Date.now(),
+    next,
+    retry
+  }
+}
+export function unchanged(c: Context, s: Source, pt: Checkpoint) {
+  return (
+    pt.branch === s.branch &&
+    pt.revision === c.revision &&
+    pt.stamp === (c.dirtyStamp || '') &&
+    JSON.stringify(pt.dirty) === JSON.stringify(c.dirty)
+  )
+}
+function held(r: Run, e: unknown) {
+  const code = e instanceof Error ? e.message : ''
+  if (code !== 'GROUP_CHANGED' && code !== 'REVIEW_REQUIRED') r.recovery = 'checkpoint'
+  else delete r.recovery
+  if (code === 'PROVIDER_BUSY')
+    note(
+      r,
+      'paused',
+      '같은 서비스의 다른 작업이 끝나면 이어서 실행하세요.',
+      'Another job is using this provider. Continue when it finishes.'
+    )
+  else if (code === 'SWITCH_UNCONFIRMED')
+    note(
+      r,
+      'paused',
+      '계정 전환 여부를 Orca에서 확인하세요. 작업은 전송하지 않았어요.',
+      'Confirm the selected account in Orca. No task was sent.'
+    )
+  else if (code === 'CHANGED' || code === 'BUSY')
+    note(
+      r,
+      'paused',
+      '작업 공간의 변경 또는 충돌을 확인하세요.',
+      'Review workspace changes or overlapping work.'
+    )
+  else if (code === 'GROUP_CHANGED' || code === 'REVIEW_REQUIRED')
+    note(
+      r,
+      'paused',
+      '프로젝트의 실행 설정이 바뀌었습니다. 계획을 다시 만드세요.',
+      'Project permissions changed. Create a new plan.'
+    )
+  else
+    note(
+      r,
+      'paused',
+      '계정, 모델 또는 잔여량을 확인한 후 이어서 실행하세요.',
+      'Check the account, model or reserve before continuing.'
+    )
 }
 async function dispatch(port: Port, s: Source, book: Book, r: Run) {
   if (r.launches >= r.preview.policy.limit) {
     note(r, 'paused', '실행 예산을 모두 사용했어요.', 'Launch budget reached.')
-    return
+    return port.save(s, book)
   }
   if (port.cancelled(r.id) || r.pause) {
-    note(r, 'stopped', '추가 실행을 취소했어요.', 'Further steps cancelled.')
-    return
+    stop(r)
+    return port.save(s, book)
   }
+  let sent = false
+  const send = async () => {
+    if (port.cancelled(r.id) || r.pause) {
+      stop(r)
+      return port.save(s, book)
+    }
+    sent = true
+    delete r.recovery
+    r.lastDispatch = randomUUID()
+    r.preview.tasks[r.index].route = structuredClone(r.route)
+    return sendOnce(port, s, book, r)
+  }
+  if (!port.permit) return send()
+  try {
+    await port.permit(s, book, send)
+  } catch (e) {
+    if (sent) throw e
+    if (port.cancelled(r.id)) stop(r)
+    else held(r, e)
+    await port.save(s, book)
+  }
+}
+async function sendOnce(port: Port, s: Source, book: Book, r: Run) {
   r.launches++
   r.stepAt = Date.now()
   r.busyAt = r.stepAt
@@ -119,7 +202,7 @@ async function dispatch(port: Port, s: Source, book: Book, r: Run) {
   await port.save(s, book)
   if (port.cancelled(r.id)) {
     note(r, 'stopped', '실행을 취소했어요.', 'Start cancelled.')
-    return
+    return port.save(s, book)
   }
   try {
     const reply = receipt(await port.call(s, launchArgs(s, r.route, taskPrompt(r))))
@@ -152,11 +235,42 @@ export async function start(port: Port, s: Source, b: Book, key: string, reviewe
     throw new Error('PLAN_BLOCKED')
   if (!reviewed && (p.mode !== 'auto' || p.reviews.length)) throw new Error('REVIEW_REQUIRED')
   if (active(b.run?.phase || 'stopped')) throw new Error('ALREADY_ACTIVE')
+  await port.verifyPolicy?.(s, p)
   const [ctx, catalog] = await Promise.all([port.context(s, p.plan.goal), port.providers(s)])
   if (ctx.concurrent || conflict(ctx, p)) throw new Error('BUSY')
   if (!matchSnapshot(ctx, p)) throw new Error('CHANGED')
-  if (!p.tasks.every((t) => t.route && available(t.route, catalog, p))) throw new Error('NO_ROUTE')
+  // Actions approved in Plan keep their route. Auto can replace a stale managed
+  // choice within its existing allowlist, provided the new path is fully known.
+  const first = p.tasks[0]
+  if (!first?.route) throw Error('NO_ROUTE')
+  if (!available(first.route, catalog, p)) {
+    if (reviewed || !first.route.account || p.mode !== 'auto' || !p.policy.pool) throw Error('NO_ROUTE')
+    const replacement = reroute(p, first, catalog, b)
+    if (!replacement) throw Error('NO_ROUTE')
+    first.route = replacement
+  }
+  if (first.route.account && first.route.remaining !== null) {
+    const row = catalog
+      .find((a) => a.id === first.route!.agent)
+      ?.accounts?.find((a) => a.key === first.route!.account?.key)
+    if (!row) throw Error('NO_ROUTE')
+    if (row.windows[0] && first.route.agent !== 'antigravity') {
+      first.route.account.window = row.windows[0]
+      first.route.account.updated = row.updated
+      first.route.remaining = row.windows[0].left - (row.held || 0)
+      if (
+        !reviewed &&
+        first.route.remaining - first.route.account.reserve < first.route.account.estimate.cost
+      ) {
+        const replacement = reroute(p, first, catalog, b)
+        if (!replacement) throw Error('NO_ROUTE')
+        first.route = replacement
+      }
+    }
+  }
   const run = begin(b, p)
+  run.branch = s.branch
+  run.checkpoint = snapshot(ctx, s, 0)
   if (p.policy.verifyFirst && p.policy.check !== 'diff') {
     note(
       run,
@@ -228,20 +342,31 @@ export async function start(port: Port, s: Source, b: Book, key: string, reviewe
   }
   await dispatch(port, s, b, run)
 }
-function recordStats(b: Book, r: Run, ok: boolean) {
+function recordStats(b: Book, r: Run, ok: boolean, observed?: number, verified = true) {
   const step = r.preview.tasks[r.index],
     route = r.route
   const key = metricKey(step.kind, route.agent, route.model, route.effort)
   const stat = b.stats.find((x) => x.key === key) || { counts: 0, passed: 0, duration: 0, key }
-  stat.counts++
-  stat.passed += Number(ok)
-  stat.duration += Math.round((Date.now() - r.stepAt) / 1000)
+  if (verified) {
+    stat.counts++
+    stat.passed += Number(ok)
+    stat.duration += Math.round((Date.now() - r.stepAt) / 1000)
+  }
+  stat.times = [
+    ...(stat.times || []).slice(-11),
+    Math.max(1, Math.round((Date.now() - r.stepAt) / 1000))
+  ]
+  if (route.account && observed)
+    rememberCost(stat, route.account.key, observed, route.account.window?.name)
   b.stats = [stat, ...b.stats.filter((x) => x.key !== key)].slice(0, 45)
 }
 export function progress(raw: unknown) {
   const data = object(raw)
   const items = list(data.entries).map(object)
-  const last = items.filter((x) => x.kind === 'message' && x.role === 'assistant').at(-1)
+  const lastMessage = items
+    .filter((x) => x.kind === 'message' && (x.role === 'assistant' || x.role === 'user'))
+    .at(-1)
+  const last = lastMessage?.role === 'assistant' ? lastMessage : undefined
   const state = str(data.state || object(data.mainAgentState).state, 26)
   const message = str(last?.text, 52000)
   const tools = items.filter((x) => x.kind === 'tool')
@@ -257,6 +382,37 @@ export function progress(raw: unknown) {
       tools.slice(-3).map((t) => [str(t.name, 45), str(t.state, 24)])
     ])
   }
+}
+function reroute(
+  p: Preview,
+  step: Preview['tasks'][number],
+  catalog: Provider[],
+  b: Book,
+  previous?: Route,
+  retry = false,
+  limited = false
+) {
+  const route = routeFor({
+    goal: p.plan.goal + ' ' + step.title,
+    kind: step.kind,
+    policy: p.policy,
+    providers: catalog,
+    lang: p.lang,
+    risk: p.plan.risk,
+    stats: b.stats,
+    retry: retry && !limited ? previous : undefined,
+    sticky: !retry ? previous?.account?.key : undefined,
+    avoid: limited ? previous?.account?.key : undefined
+  })
+  if (
+    !route ||
+    route.remaining === null ||
+    !route.model ||
+    (retry && previous && sameRoute(route, previous)) ||
+    (route.account && route.remaining - route.account.reserve < route.account.estimate.cost)
+  )
+    return null
+  return route
 }
 async function finishStep(port: Port, s: Source, b: Book, r: Run, answer: string) {
   const p = r.preview,
@@ -275,22 +431,67 @@ async function finishStep(port: Port, s: Source, b: Book, r: Run, answer: string
   await port.save(s, b)
   const ctx = await port.context(s, p.plan.goal)
   const collision = conflict(ctx, p) || ctx.concurrent > 0
-  const onHold = r.pause || port.cancelled(r.id) || collision || report.status === 'blocked'
+  const limit = report.status === 'limited'
+  const onHold = r.pause || port.cancelled(r.id) || collision || report.status === 'blocked' || limit
   const local = onHold ? [] : await port.verify(s, ctx, p)
   const evidence = local.map((e) => ({ ...e, info: redact(e.info, 380) }))
   const good = report.status === 'done' && report.claims.length > 0 && evidence.every((e) => e.ok)
   const tested = p.policy.check !== 'diff' && evidence.some((e) => e.ok && e.name !== 'git diff --check')
   const summary = redact(report.summary, 620)
+  const more = r.index + 1 < p.tasks.length
+  let catalog: Provider[] | undefined
+  let observed: number | undefined
+  if ((!onHold && (r.route.account || more || !good)) || limit) {
+    catalog = await port.providers(s).catch(() => [])
+    if (
+      !onHold &&
+      r.route.account &&
+      !r.route.account.change &&
+      (!port.cleanSample || (await port.cleanSample(s, r.route).catch(() => false)))
+    ) {
+      observed = observe(r.route, catalog)
+    }
+  }
   r.results.push({
     number: r.index + 1,
     outcome: report.status,
     summary,
+    decisions: report.decisions.map((t) => redact(t, 160)),
+    next: redact(report.next, 380),
+    ...(observed ? { observed } : {}),
     claims: report.claims.map((t) => redact(t)),
     evidence,
     route: r.route,
     elapsed: Date.now() - r.stepAt
   })
-  if (!onHold && (tested || evidence.some((e) => !e.ok))) recordStats(b, r, good)
+  const verified = tested || evidence.some((e) => !e.ok)
+  if (!onHold && (verified || observed || (good && r.route.account)))
+    recordStats(b, r, good, observed, verified)
+  r.checkpoint = snapshot(ctx, s, good && !onHold ? r.index + 1 : r.index, !good)
+  if (limit && !r.pause && !port.cancelled(r.id) && !collision) {
+    const old = catalog
+      ?.find((v) => v.id === r.route.agent)
+      ?.accounts?.find((v) => v.key === r.route.account?.key)
+    // Never infer a limit from prose, a login error or a missing response.
+    if (
+      !old?.active ||
+      old.unavailable ||
+      old.remaining !== 0 ||
+      !p.policy.pool?.switching ||
+      p.plan.risk ||
+      r.limitHandoffs?.includes(r.index) ||
+      r.launches + p.tasks.length - r.index > p.policy.limit
+    ) {
+      note(
+        r,
+        'review',
+        '한도와 현재 세션을 확인하세요. 자동으로 다시 보내지 않았어요.',
+        'Check the limit and the existing session. No automatic resend.'
+      )
+      return
+    }
+    r.limitHandoffs = [...(r.limitHandoffs || []), r.index]
+  }
   if (port.cancelled(r.id) || r.pause) {
     note(r, 'stopped', '현재 단계 이후 실행을 중단했어요.', 'Stopped after the current step.')
     return
@@ -334,7 +535,7 @@ async function finishStep(port: Port, s: Source, b: Book, r: Run, answer: string
       )
     return
   }
-  if (!good) {
+  if (!good && !limit) {
     // Do not retry unclear outcomes, setup failures, unverified text or a repeated error.
     const failed = evidence.find((e) => !e.ok)
     const key = (failed?.info || report.claims.join('|') || summary)
@@ -373,35 +574,21 @@ async function finishStep(port: Port, s: Source, b: Book, r: Run, answer: string
       return
     }
   }
-  const catalog = await port.providers(s)
+  // Commit evidence and the still-unsent step before any new selection. The
+  // dispatch write-ahead record clears this marker before invoking the CLI.
+  r.recovery = 'checkpoint'
+  await port.save(s, b)
   const next = good ? p.tasks[r.index + 1] : step
-  let route = next.route
-  if (!good || !route || !available(route, catalog, p)) {
-    route = routeFor({
-      goal: p.plan.goal,
-      kind: next.kind,
-      policy: p.policy,
-      providers: catalog,
-      lang: p.lang,
-      risk: p.plan.risk,
-      stats: b.stats,
-      retry: good ? undefined : r.route
-    })
-    if (!route || route.remaining === null || !route.model || (!good && sameRoute(route, r.route))) {
-      note(
-        r,
-        'paused',
-        '대체 경로가 없거나 잔여량이 불확실해요.',
-        'No suitable alternative or quota is unknown.'
-      )
-      return
-    }
+  const route = reroute(p, next, catalog || [], b, r.route, !good, limit)
+  if (!route) {
+    held(r, new Error('ACCOUNT_UNAVAILABLE'))
+    return
   }
   const check = await port.context(s, p.plan.goal)
   if (
     check.concurrent ||
     conflict(check, p) ||
-    check.revision !== ctx.revision ||
+    !unchanged(check, s, r.checkpoint) ||
     (check.incomplete && !ctx.incomplete)
   ) {
     note(
@@ -415,7 +602,14 @@ async function finishStep(port: Port, s: Source, b: Book, r: Run, answer: string
   if (good) {
     r.index++
     r.signatures = []
-  } else
+  } else if (limit)
+    note(
+      r,
+      'checking',
+      '확인된 한도로 인해 남은 작업을 인계합니다.',
+      'Confirmed quota limit. Handing off the remaining work.'
+    )
+  else
     note(
       r,
       'checking',
@@ -429,6 +623,10 @@ async function finishStep(port: Port, s: Source, b: Book, r: Run, answer: string
 export async function tick(port: Port, s: Source, b: Book) {
   const r = b.run
   if (!r || !active(r.phase)) return
+  if (port.cancelled(r.id)) {
+    stop(r)
+    return port.save(s, b)
+  }
   if (!r.session || r.phase === 'launching' || r.phase === 'checking') {
     note(
       r,
@@ -445,15 +643,21 @@ export async function tick(port: Port, s: Source, b: Book) {
     read = progress(await port.call(s, ['agent', 'read', r.session, '--limit', '60']))
     r.misses = 0
   } catch {
-    if (++r.misses >= 4)
+    if (++r.misses >= 4) {
+      r.recovery = 'session'
       note(
         r,
         'unknown',
         '세션을 읽을 수 없어요. Orca에서 상태를 확인하세요.',
         'Session unreadable. Check Orca before continuing.'
       )
+    }
     await port.save(s, b)
     return
+  }
+  if (port.cancelled(r.id)) {
+    stop(r)
+    return port.save(s, b)
   }
   if (read.state === 'done') {
     try {
@@ -486,8 +690,62 @@ export async function tick(port: Port, s: Source, b: Book) {
   }
   if (JSON.stringify(r) !== old) await port.save(s, b)
 }
+// Only a confirmed, journaled session can be reattached. A pause before a
+// launch has a checkpoint instead. Lost launch acknowledgments have neither.
+export async function recover(port: Port, s: Source, b: Book, id: string) {
+  const r = b.run
+  if (
+    !r ||
+    r.id !== id ||
+    active(r.phase) ||
+    !r.recovery ||
+    b.preview ||
+    r.preview.workspace !== s.id ||
+    r.branch !== s.branch
+  )
+    throw Error('STALE_PLAN')
+  const p = r.preview
+  await port.verifyPolicy?.(s, p)
+  if (r.recovery === 'session') {
+    if (!/^orca_session_id:[\w.-]{6,180}$/.test(r.session)) throw Error('STALE_PLAN')
+    const result = progress(await port.call(s, ['agent', 'read', r.session, '--limit', '60']))
+    if (!['done', 'working', 'waiting', 'blocked'].includes(result.state)) throw Error('NOT_CONFIRMED')
+    if (result.state === 'done' && parseResult(result.message, r).status === 'unknown')
+      throw Error('NOT_CONFIRMED')
+    const ctx = await port.context(s, p.plan.goal)
+    if (ctx.revision !== (r.checkpoint?.revision ?? p.context.revision) || conflict(ctx, p))
+      throw Error('CHANGED')
+    r.pause = false
+    delete r.recovery
+    r.busyAt = Date.now()
+    r.misses = 0
+    note(r, 'running', '기존 세션에 다시 연결했어요.', 'Tracking the original session again.')
+    await port.save(s, b)
+    return
+  }
+  const pt = r.checkpoint
+  if (!pt || r.launches >= p.policy.limit || !p.tasks[pt.next]) throw Error('STALE_PLAN')
+  const [ctx, providers] = await Promise.all([port.context(s, p.plan.goal), port.providers(s)])
+  if (!unchanged(ctx, s, pt) || ctx.incomplete || !ctx.git) throw Error('CHANGED')
+  if (ctx.concurrent || conflict(ctx, p)) throw Error('BUSY')
+  const limited = r.limitHandoffs?.includes(pt.next)
+  const prev =
+    r.results
+      .slice()
+      .reverse()
+      .find((v) => v.number === pt.next + 1)?.route || r.route
+  const route = reroute(p, p.tasks[pt.next], providers, b, prev, pt.retry, limited)
+  if (!route) throw Error('NO_ROUTE')
+  if (r.index !== pt.next) r.signatures = []
+  r.index = pt.next
+  r.route = route
+  r.pause = false
+  note(r, 'checking', '저장된 단계부터 이어서 실행합니다.', 'Continuing from the saved step.')
+  await dispatch(port, s, b, r)
+}
 export function stop(r: Run) {
   r.pause = true
+  if (r.session && ['running', 'waiting'].includes(r.phase)) r.recovery = 'session'
   note(
     r,
     'stopped',

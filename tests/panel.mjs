@@ -1,0 +1,272 @@
+import { JSDOM } from 'jsdom'
+import { readFileSync } from 'node:fs'
+import { strict as assert } from 'node:assert'
+import { draft } from '../src/planning.ts'
+import { initialBook, preferences } from '../src/types.ts'
+import { providersFrom } from '../src/router.ts'
+import { fileURLToPath } from 'node:url'
+import { normalizeGroups, selection } from '../src/accounts.ts'
+const folder = fileURLToPath(new URL('../panel/', import.meta.url))
+const html = readFileSync(folder + 'index.html', 'utf8')
+const src = readFileSync(folder + 'app.js', 'utf8')
+const context = {
+  stack: ['Node.js'],
+  git: true,
+  revision: '123',
+  dirty: [],
+  overlap: [],
+  concurrent: 0,
+  incomplete: false,
+  checks: ['diff', 'node'],
+  paths: ['src/Orders.ts'],
+  hints: ['AGENTS.md']
+}
+const providers = providersFrom(
+  { agents: [{ id: 'codex', name: 'Codex' }] },
+  [{ agent: 'codex', models: [{ id: 'gpt-example', efforts: ['low', 'medium', 'high', 'xhigh'] }] }],
+  { rateLimits: { codex: { session: { usedPercent: 22 } } } }
+)
+const source = { id: 'abc', label: 'Sandbox', branch: 'main', path: 'none' }
+const book = initialBook()
+const active = 'a'.repeat(24),
+  second = 'b'.repeat(24)
+providers[0].accounts = [active, second].map((key, i) => ({
+  key,
+  label: i ? 'sa•• #5678' : 'ex•• #1234',
+  active: i === 0,
+  canSwitch: true,
+  remaining: i ? 92 : 78,
+  windows: [{ name: 'session', left: i ? 92 : 78, reset: Date.now() + 100000 }]
+}))
+let groups = normalizeGroups(null),
+  listener = () => {},
+  last = {}
+const store = new Map()
+const outbound = []
+const request = async (name, data) => {
+  JSON.parse(JSON.stringify(data))
+  outbound.push(name)
+  switch (name) {
+    case 'overview':
+      return {
+        ok: true,
+        data: { book, workspace: source, context, providers, groups, planners: ['codex'] }
+      }
+    case 'setGroups': {
+      const g = normalizeGroups(data.groups)
+      if (selection(g)?.switching) assert.equal(data.consent, true)
+      groups = { ...g, revision: 'new' }
+      return { ok: true, data: groups }
+    }
+    case 'recover':
+      last.recover = data
+      return { ok: true, data: book }
+    case 'usage':
+    case 'catalog':
+      return { ok: true, data: providers }
+    case 'book':
+      return { ok: true, data: book }
+    case 'draft': {
+      const { lang, mode, goal } = data
+      const p = await draft(
+        {
+          goal,
+          lang,
+          mode,
+          context,
+          providers,
+          source,
+          stats: [],
+          planners: ['codex'],
+          policy: {
+            ...preferences(data.policy),
+            pool: selection(groups),
+            groupRevision: groups.revision
+          }
+        },
+        null,
+        async () =>
+          mode === 'ask'
+            ? 'text <img src=x onerror="window.bug=1">'
+            : JSON.stringify({
+                brief: goal + ' (improved)',
+                steps: [{ title: 'Build', kind: 'build', work: 'Implement' }],
+                acceptance: ['Check']
+              })
+      )
+      if (['auto', 'plan'].includes(mode)) book.preview = p
+      return { ok: true, data: { preview: p } }
+    }
+    case 'start':
+      assert.equal(data.key, book.preview.key)
+      assert.equal(book.preview.blocks.length, 0)
+      assert.ok(!book.preview.plan.question)
+      book.preview = null
+      return { ok: true, data: book }
+    case 'clear':
+      book.preview = null
+      return { ok: true, data: book }
+    default:
+      throw Error(name)
+  }
+}
+const mock = {
+  locale: 'ko',
+  storage: { get: async (n) => store.get(n) || null, set: async (k, v) => store.set(k, v) },
+  plugin: {
+    request,
+    on: (_, cb) => {
+      listener = cb
+    }
+  },
+  on: () => {},
+  files: {
+    saveAs: async (opts) => {
+      assert.ok(opts.data.includes('Governor'))
+      last.report = opts.data
+    }
+  }
+}
+const dom = new JSDOM(html, { runScripts: 'outside-only' })
+dom.window.orca = mock
+dom.window.eval(src)
+const $ = (s) => dom.window.document.querySelector(s)
+const wait = () => new Promise((r) => setTimeout(r, 8))
+const click = async (s) => {
+  assert.ok($(s), s)
+  $(s).click()
+  await wait()
+  assert.ok($('#error').hidden, $('#error').textContent)
+}
+const type = (s, v) => {
+  $(s).value = v
+  $(s).dispatchEvent(new dom.window.Event('input', { bubbles: true }))
+}
+await wait()
+assert.equal($('#heading').textContent, '무엇을 만들고 싶으세요?')
+assert.ok($('#inventory').textContent.includes('78%'))
+type('#goal', '메모 추가')
+await click('#enhance')
+assert.ok($('#goal').value.includes('improved'))
+await click('#undo')
+assert.equal($('#goal').value, '메모 추가')
+await click('[data-mode="ask"]')
+await click('#submit')
+assert.ok($('#transient').textContent.includes('<img') && !$('#transient img'))
+await click('[data-mode="plan"]')
+type('#goal', '주문 목록 엑셀 다운로드')
+await click('#submit')
+assert.ok($('#answer'))
+type('#answer', '검색 결과 전체')
+await click('[data-action="revise"]')
+assert.ok($('#work').textContent.includes('검색 결과 전체'))
+await click('[data-action="export"]')
+await click('[data-action="execute"]')
+assert.equal(outbound.filter((n) => n === 'start').length, 1)
+await click('[data-mode="auto"]')
+type('#goal', 'Fix typo in logo')
+await click('#submit')
+assert.equal(outbound.filter((n) => n === 'start').length, 2)
+type('#goal', '결제 인증 및 환불')
+await click('#submit')
+assert.equal(outbound.filter((n) => n === 'start').length, 2)
+assert.ok($('#work').textContent.includes('검토'))
+await click('#options')
+assert.ok(!$('#settings').hidden)
+const select = $('[data-setting="agent"]')
+select.value = 'codex'
+select.dispatchEvent(new dom.window.Event('change', { bubbles: true }))
+await wait()
+assert.equal(store.get('prefs.abc').agent, 'codex')
+await click('#locale')
+assert.equal($('#heading').textContent, 'What would you like to build?')
+await click('[data-action="clear"]')
+await click('[data-action="clear"]')
+assert.equal($('#goal').value, '')
+assert.equal($('#inventory details').open, false)
+assert.equal($('#submit').disabled, true)
+const update = async (s, val) => {
+  const el = $(s)
+  assert.ok(el, s)
+  if (typeof val === 'boolean') el.checked = val
+  else el.value = val
+  el.dispatchEvent(new dom.window.Event('input', { bubbles: true }))
+  el.dispatchEvent(new dom.window.Event('change', { bubbles: true }))
+  await wait()
+}
+await click('[data-action="groups"]')
+assert.equal($('#composer').hidden, true)
+await click('[data-action="group-add"]')
+await update('[data-group="name"]', 'Work <input>')
+await update('[data-member="' + active + '"]', true)
+await update('[data-member="' + second + '"]', true)
+await update('[data-group="switching"]', true)
+assert.match($('#groups').textContent, /Other chats/)
+await update('[data-group="strategy"]', 'custom')
+await update('[data-rule="0"]', 'active')
+await update('[data-floor="' + active + '"]', '80')
+await click('[data-action="move-1"]')
+await click('[data-action="group-save"]')
+assert.equal(selection(groups).members[0], second)
+assert.equal(selection(groups).rules[0], 'active')
+assert.equal(selection(groups).floors[active], 80)
+assert.ok(!$('#settings .clip input'))
+assert.equal($('#composer').hidden, false)
+assert.equal($('[data-mode="ask"]'), null)
+type('#goal', 'Add a deterministic sort order.')
+await click('[data-mode="plan"]')
+await click('#submit')
+assert.match($('#work').textContent, /5678/)
+assert.ok($('#work').textContent.includes('Complexity estimate'))
+await click('[data-action="export"]')
+assert.doesNotMatch(last.report, /a{24}|b{24}/)
+await click('[data-action="execute"]')
+await click('#options')
+await update('[data-setting="autoCheck"]', true)
+assert.equal(store.get('prefs.abc').autoCheck, true)
+await click('[data-action="close"]')
+await click('[data-mode="auto"]')
+type('#goal', 'Add a pagination helper')
+await click('#submit')
+assert.equal(outbound.filter((n) => n === 'start').length, 4)
+await click('#options')
+await click('[data-action="groups"]')
+await click('[data-action="group-remove"]')
+await click('[data-action="group-cancel"]')
+assert.equal(groups.pools.length, 1)
+const preview = await draft({
+  goal: 'Use this',
+  lang: 'en',
+  mode: 'plan',
+  context,
+  providers,
+  source,
+  stats: [],
+  planners: [],
+  policy: preferences({ planner: 'local' })
+})
+book.run = {
+  id: 'run-123',
+  preview,
+  route: preview.tasks[0].route,
+  index: 0,
+  phase: 'paused',
+  launches: 1,
+  status: 'Provider busy',
+  session: 'orca_session_id:123456',
+  results: [],
+  events: [],
+  recovery: 'checkpoint',
+  checkpoint: { next: 0, at: Date.now(), dirty: ['src/a.ts'], branch: 'main', revision: 'abc123' }
+}
+listener({ workspace: source.id })
+await new Promise((r) => setTimeout(r, 240))
+assert.ok($('#work').textContent.includes('src/a.ts'))
+await click('[data-action="recover"]')
+assert.equal(last.recover.run, 'run-123')
+await click('[data-action="report"]')
+assert.match(last.report, /abc123/)
+dom.window.close()
+console.log(
+  'OK: hydration, empty input guard, budget, enhancement, undo, Ask, XSS, plan/clarify, save, consent, auto, review, pin, language, clean-up'
+)

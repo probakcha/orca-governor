@@ -4,6 +4,50 @@ export type Planner = 'auto' | 'local' | 'codex' | 'claude' | 'antigravity'
 export type Policy = 'economy' | 'balanced' | 'quality'
 export type Check = 'diff' | 'node' | 'npm' | 'cargo' | 'go' | 'pytest' | 'orca'
 export type Mode = 'ask' | 'enhance' | 'plan' | 'auto'
+export type Allocation =
+  | 'auto'
+  | 'economy'
+  | 'balanced'
+  | 'performance'
+  | 'priority'
+  | 'reserve'
+  | 'custom'
+export type Rule = 'order' | 'reset' | 'weekly' | 'remaining' | 'session' | 'active'
+export type Pool = {
+  id: string
+  name: string
+  members: string[]
+  strategy: Allocation
+  switching: boolean
+  floors: Record<string, number>
+  rules: Rule[]
+}
+export type Groups = { selected: string; pools: Pool[]; revision: string }
+export type Window = { name: 'session' | 'weekly' | 'monthly'; left: number; reset: number | null }
+export type Account = {
+  key: string
+  label: string
+  active: boolean
+  system: boolean
+  canSwitch: boolean
+  unavailable: boolean
+  duplicate: boolean
+  remaining: number | null
+  reset: number | null
+  updated: number
+  windows: Window[]
+  held?: number
+}
+export type Estimate = { cost: number; samples: number; seconds: number | null }
+export type Choice = {
+  key: string
+  label: string
+  change: boolean
+  reserve: number
+  window?: Window
+  updated: number
+  estimate: Estimate
+}
 export type Preferences = {
   strategy: Policy
   planner: Planner
@@ -16,6 +60,9 @@ export type Preferences = {
   blocked: string[]
   knownOnly: boolean
   verifyFirst: boolean
+  autoCheck?: boolean
+  pool?: Pool
+  groupRevision?: string
 }
 export type Provider = {
   id: string
@@ -25,6 +72,8 @@ export type Provider = {
   remaining: number | null
   reset: number | null
   models: Model[]
+  accounts?: Account[]
+  unavailableForSwitch?: boolean
 }
 export type Model = {
   id: string
@@ -73,8 +122,16 @@ export type Route = {
   effort: string
   remaining: number | null
   reason: string
+  account?: Choice
 }
-export type Metric = { key: string; counts: number; passed: number; duration: number }
+export type Metric = {
+  key: string
+  counts: number
+  passed: number
+  duration: number
+  times?: number[]
+  costs?: Record<string, number[]>
+}
 export type Task = Piece & { route: Route | null }
 export type Preview = {
   key: string
@@ -99,6 +156,18 @@ export type StepResult = {
   evidence: Evidence[]
   route: Route
   elapsed: number
+  decisions?: string[]
+  next?: string
+  observed?: number
+}
+export type Checkpoint = {
+  branch: string
+  revision: string
+  dirty: string[]
+  stamp: string
+  at: number
+  next: number
+  retry: boolean
 }
 export type Phase =
   | 'launching'
@@ -133,6 +202,12 @@ export type Run = {
   baseline: string[]
   route: Route
   misses: number
+  checkpoint?: Checkpoint
+  branch?: string
+  switched?: number
+  lastDispatch?: string
+  limitHandoffs?: number[]
+  recovery?: 'checkpoint' | 'session'
 }
 export type History = { title: string; phase: Phase; when: number; count: number; agent: string }
 export type Book = { run: Run | null; preview: Preview | null; stats: Metric[]; history: History[] }
@@ -218,6 +293,7 @@ export function preferences(input: unknown): Preferences {
       : '',
     blocked: lines(d.blocked, 50, 64).filter(safeId),
     knownOnly: d.knownOnly === true,
+    autoCheck: d.autoCheck === true,
     verifyFirst:
       d.verifyFirst === true &&
       typeof d.check === 'string' &&

@@ -146,15 +146,20 @@ export async function cli(cwd: string, args: string[], ms = 25000) {
   }
   return msg.result
 }
+export async function accountCall(s: Source, args: string[]) {
+  // Account commands always target the local machine. Do not log output or cache a raw record.
+  const x = await runFile(binary('orca', s.path), ['account', ...args, '--json'], s.path, 35000)
+  if (x.code || x.cut) throw Error('ACCOUNT_UNAVAILABLE')
+  const reply = object(JSON.parse(x.stdout))
+  if (!reply.ok || !reply.result) throw Error('ACCOUNT_UNAVAILABLE')
+  return reply.result
+}
 export async function discover(s: Source) {
   const selector = ['--worktree', s.selector]
   const [installed, models, account] = await Promise.all([
     cli(s.path, ['agent', 'installed', ...selector]).catch(() => null),
     cli(s.path, ['agent', 'models', ...selector], 35000).catch(() => null),
-    // account list is a host-only command; avoid --environment. Never persist account records.
-    runFile(binary('orca', s.path), ['account', 'list', '--json'], s.path, 16000)
-      .then((x) => (x.code || x.cut ? null : object(JSON.parse(x.stdout)).result))
-      .catch(() => null)
+    accountCall(s, ['list']).catch(() => null)
   ])
   return providersFrom(installed, models, account)
 }
@@ -191,7 +196,13 @@ async function dirty(path: string) {
     '-z',
     '--untracked-files=all'
   ])
-  return { paths: dirtyPaths(status), large: status.split('\0').length > 251 }
+  const paths = dirtyPaths(status)
+  // A private or unrepresentable path must trigger review without disclosing its name.
+  return {
+    paths,
+    large: status.split('\0').filter(Boolean).length !== paths.length,
+    statusHash: createHash('sha256').update(status).digest('hex')
+  }
 }
 async function manifest(path: string) {
   try {
@@ -286,10 +297,13 @@ export async function contextFor(
       const stamps = await Promise.all(
         current.paths.map(async (name) => {
           const v = await lstat(join(path, name)).catch(() => null)
-          return [name, v?.size, v?.mtimeMs]
+          return [name, v?.size, v?.mtimeMs, v?.ctimeMs]
         })
       )
-      ctx.dirtyStamp = createHash('sha256').update(JSON.stringify(stamps)).digest('hex')
+      ctx.dirtyStamp = createHash('sha256')
+        .update(current.statusHash)
+        .update(JSON.stringify(stamps))
+        .digest('hex')
       ctx.incomplete = current.large || otherPaths.length > 8
       const peer = await Promise.all(
         otherPaths.slice(0, 8).map(async (a) => {

@@ -1,24 +1,11 @@
 import { object, list, str, safeId, safeModel, say } from './types.ts'
 import type { Kind, Provider, Route, Model, Preferences, Metric, Lang, RecordValue } from './types.ts'
 
-function allowance(q: RecordValue, now: number): { remaining: number | null; reset: number | null } {
-  const updated = Number(q.updatedAt)
-  const windows = [q.session, q.weekly, q.monthly]
-    .map(object)
-    .filter(
-      (w) =>
-        typeof w.usedPercent === 'number' &&
-        Number.isFinite(w.usedPercent) &&
-        w.usedPercent >= 0 &&
-        (!w.resetsAt || Number(w.resetsAt) > now)
-    )
-  if ((updated && now - updated > 45 * 60000) || q.error || !windows.length)
-    return { remaining: null, reset: null }
-  const tight = windows.sort((a, b) => Number(b.usedPercent) - Number(a.usedPercent))[0]
-  return {
-    remaining: Math.max(0, Math.floor(100 - Number(tight.usedPercent))),
-    reset: Number(tight.resetsAt) || null
-  }
+import { accountsFor, signedOut, supported, windowsOf } from './accounts.ts'
+import { chooseAccount } from './allocation.ts'
+function allowance(q: RecordValue, now: number) {
+  const w = windowsOf(q, now)[0]
+  return { remaining: w?.left ?? null, reset: w?.reset ?? null }
 }
 export function providersFrom(
   installed: unknown,
@@ -60,19 +47,15 @@ export function providersFrom(
           }
           return model
         })
-      const unavailable =
-        ['signed-out', 'signed_out', 'unauthenticated', 'not_signed_in', 'disabled'].includes(
-          str(q.status)
-        ) ||
-        /signed.out|unauthenticated|no.credentials|not.signed.in/i.test(
-          str(object(q.usageMetadata).failureKind)
-        )
+      const unavailable = signedOut(q) || (supported(id) && !acct)
+      const accounts = accountsFor(id, acct, now)
       return {
         id,
         name: str(a.name, 70) || id,
         primary: a.default === true,
         models,
         ...limits,
+        ...(accounts ? { accounts } : {}),
         unavailable
       }
     })
@@ -143,7 +126,8 @@ export type RouteInput = {
   providers: Provider[]
   stats: Metric[]
   retry?: Route
-  planning?: boolean
+  avoid?: string
+  sticky?: string
 }
 export function routeFor(x: RouteInput): Route | null {
   const { lang, policy: p, kind } = x
@@ -159,19 +143,31 @@ export function routeFor(x: RouteInput): Route | null {
     )
   )
   for (const a of x.providers) {
-    if (a.unavailable || p.blocked.includes(a.id) || (p.agent && p.agent !== a.id)) continue
+    if (p.blocked.includes(a.id) || (p.agent && p.agent !== a.id)) continue
     // A provider without a catalog may only run its own defaults after an explicit review.
     const ms: Model[] = a.models.length ? a.models : [{ id: '', label: '', efforts: [], primary: false }]
     for (const m of ms) {
-      const quota = m.remaining ?? a.remaining
-      if (quota === null ? p.knownOnly : quota <= p.reserve) continue
       if (p.model && p.model !== m.id) continue
       const effort = level(m, target, p.effort)
       if (p.effort && !effort) continue
+      const history = x.stats.find((s) => s.key === metricKey(kind, a.id, m.id, effort))
+      const decision = chooseAccount({
+        provider: a,
+        model: m,
+        policy: p,
+        metric: history,
+        depth: target,
+        avoid: x.avoid,
+        sticky: x.sticky
+      })
+      if (!decision) continue
+      const { left: quota, account, pressure } = decision
       const n = m.id.toLowerCase()
       const light = /mini|flash|haiku|luna|lite|nano|hydrogen|fast/.test(n)
       const strong = /opus|astra|pro\b|gpt-\d+(\.\d+)?$|neon|o[134]\b/.test(n)
       let score =
+        -pressure -
+        (account?.change ? 2 : 0) +
         (quota === null ? -14 : Math.min(12, quota / 6)) +
         (a.primary ? 3 : 0) +
         (m.primary ? 5 : 0) +
@@ -186,9 +182,15 @@ export function routeFor(x: RouteInput): Route | null {
       if (quota !== null && quota <= 20) score -= 12
       if (x.retry && x.retry.agent === a.id && x.retry.model === m.id && x.retry.effort === effort)
         score -= 12
-      const history = x.stats.find((s) => s.key === metricKey(kind, a.id, m.id, effort))
       if (history && history.counts >= 3)
         score += Math.min(10, history.counts) * ((2 * history.passed) / history.counts - 1)
+      if (history && history.counts >= 3 && history.duration > 0) {
+        const typical = history.duration / history.counts
+        score -= Math.min(p.pool?.strategy === 'performance' ? 12 : 5, typical / 120)
+      }
+      if (p.pool?.strategy === 'performance' && strong) score += 6
+      if (p.pool?.strategy === 'priority' && account)
+        score -= Math.min(15, p.pool.members.indexOf(account.key) * 5)
       const why = x.retry
         ? say(lang, '검증 실패 후 재선택', 'Re-routed after a failed check')
         : x.risk
@@ -206,6 +208,7 @@ export function routeFor(x: RouteInput): Route | null {
           model: m.id,
           effort,
           remaining: quota,
+          ...(account ? { account } : {}),
           reason: [
             p.agent ? say(lang, '지정된 에이전트', 'Pinned agent') : why,
             quota === null
@@ -231,7 +234,8 @@ export function metricKey(kind: Kind, agent: string, model: string, effort: stri
   return [kind, agent, model, effort].join('|')
 }
 export function decideHelper(p: Preferences, providers: Provider[], available: string[]): string {
-  if (p.planner === 'local') return ''
+  // System CLI logins cannot be bound to a project pool.
+  if (p.planner === 'local' || p.pool) return ''
   const rank = ['codex', 'claude', 'antigravity']
   if (p.planner !== 'auto') rank.splice(0, rank.length, p.planner)
   return (

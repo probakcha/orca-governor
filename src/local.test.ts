@@ -73,3 +73,20 @@ test('real Git checks detect tracked whitespace and overlapping edits in a regis
     await rm(dir, { recursive: true, force: true })
   }
 })
+
+test('hidden changes trigger review without including private paths in the checkpoint', async () => {
+  const path = await mkdtemp(join(tmpdir(), 'gov-hidden-'))
+  try {
+    const init = await runFile(binary('git', path), ['init', '-q'], path)
+    assert.equal(init.code, 0)
+    const source = { path, id: 'x', project: null, label: 'test', selector: 'x', branch: '' }
+    const clean = await contextFor(source, [], 0)
+    await writeFile(join(path, '.private-name'), 'private-value')
+    const updated = await contextFor(source, [], 0)
+    assert.notEqual(updated.dirtyStamp, clean.dirtyStamp)
+    assert.ok(updated.incomplete)
+    assert.doesNotMatch(JSON.stringify(updated), /private-name|private-value/)
+  } finally {
+    await rm(path, { recursive: true, force: true })
+  }
+})

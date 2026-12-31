@@ -1,63 +1,104 @@
-# Governor for Orca
+# Governor 2.0 for Orca
 
-[한국어 안내](README.ko.md) · [Plugin directory](https://orca.dev/plugins/probakcha/orca-governor) · [Releases](https://github.com/probakcha/orca-governor/releases)
+[한국어 안내](README.ko.md) · [Plugin page](https://orca.dev/plugins/probakcha/orca-governor) · [Releases](https://github.com/probakcha/orca-governor/releases)
 
-Describe the result you want. Governor helps clarify the request, picks an installed agent, model and reasoning level, and tracks the work against acceptance checks. It runs in the right sidebar of Orca Desktop. English and Korean are built in.
+**What would you like to build?** Open a local project, choose the compass in Orca's right sidebar and describe your goal. Leave **Auto** selected and press **Run**. Governor prepares a plan, chooses an installed agent, model and reasoning level for each step, and tracks the results against the acceptance criteria.
 
-![Governor showing the goal and the resulting plan side by side, with sample data](assets/en.png)
+> Export this month’s orders from the mobile dashboard to an Excel file. Keep the visible columns and sort order.
 
-## Install
+![A sample request and its two-step plan in Governor](assets/en.png)
 
-Use **Settings → Plugins** in Orca Desktop 1.4.328 or later. Find **Governor** by **probakcha** in the community directory. You can also install directly from GitHub.
+## Install or update
+
+Use **Settings → Plugins** in Orca Desktop 1.4.328 or later and choose **Governor** by **probakcha**. Existing GitHub installations can upgrade in place.
 
 ```sh
-orca plugin install probakcha/orca-governor@v1.0.0
+orca plugin update probakcha.governor
 ```
 
-Review the full access notice. If you agree, run the exact approval command printed by Orca. Open the compass in the right sidebar or run `orca plugin open probakcha.governor`. For source changes, remove any development copy before installing a release.
+For a new GitHub installation, review the access notice and run the approval command Orca prints only if you agree.
 
-## Try a plan
+```sh
+orca plugin install probakcha/orca-governor@v2.0.0
+```
 
-Open a local project, select **Plan**, and enter a goal such as “Let me export the selected orders to an Excel workbook. Keep the visible columns and sort order.” You can also import a UTF-8 `.md` or `.txt` brief up to 6,000 characters. Choose **Plan** to preview. Review the proposed checks, clarify scope or revise the plan, then choose **Run plan** when ready. Use **Save** to keep the plan as Markdown. Only start work in projects you trust.
+Open with `orca plugin open probakcha.governor`. The update preserves 1.0 workspace preferences, history and statistics. Regenerate an old preview for current account information. There is no automatic replay on upgrade. Governor supports local folders and Git worktrees. SSH, WSL and paired servers are excluded.
 
-| Control | Behavior |
+## From goal to result
+
+- **Auto** chooses the steps, tools and routing. It pauses for unresolved product questions, sensitive changes, existing edits, conflicts or insufficient evidence of available resources.
+- **Plan** previews the scope, acceptance criteria and routing. Use **Revise plan** to change the brief and **Run plan** to start. Save a Markdown copy of a plan or report at any time.
+- **Enhance** expands a request with acceptance criteria. **Undo** restores the original. Import UTF-8 Markdown or plain text up to 6,000 characters with the paperclip.
+- **Ask** answers without starting implementation. It needs a signed-in planner CLI. The button is hidden for projects restricted to a group because a system CLI may use an unrelated login.
+- Ctrl or ⌘ with Enter submits the current mode. Switch between English and Korean at the top of the panel.
+
+## Optional account groups
+
+Governor keeps your current logins by default. Add and authenticate accounts through Orca's **Settings → AI Provider Accounts**. Open **Accounts & usage** to inspect reported Codex, Claude Code and Antigravity logins. The summary shows the tightest current limit. Expand a row for individual windows, reset times and the observation date. Governor excludes duplicate memberships it can identify.
+
+1. Choose **Accounts & usage → Manage accounts → New group**.
+2. Select only accounts authorized to process the same project, code and handoff data. Include the active login as well as the alternatives.
+3. To opt in, check **Switch accounts automatically** and press **Allow switching & save**. The default strategy is **Auto**.
+
+Groups apply to the project's worktrees, or just the current workspace when there is no project identifier. Governor only switches between approved accounts. Clear the switch option and apply to keep the group without switching. Select **Use current logins** and apply to remove the restriction.
+
+**Account changes affect the entire Orca host.** Governor can select a Codex or Claude login between launches. It checks for other active work on that provider and verifies the selected identity, model and remaining quota before sending work. It pauses if it cannot confirm a switch. The selected login stays active and other chats may use it on their next turn. Antigravity uses the current shared login only. External account changes and Orca's own automatic switching are outside the plugin's control. Use separate hosts for strict organizational isolation.
+
+![Sample account dashboard and saved progress during handoff](assets/accounts-en.png)
+
+<details>
+<summary>Routing strategies and reserves</summary>
+
+| Strategy | Preference |
 | --- | --- |
-| **Enhance** | Expand a goal into a brief with acceptance criteria. Undo restores the original. Reusing an unchanged draft within five minutes avoids another planning call when context is unchanged. |
-| **Ask** | Send a question to an eligible planning CLI. No implementation job starts. |
-| **Plan** | Draft ordered steps, group related edits, flag overlap and explain routing choices. The plan stays editable until execution. |
-| **Auto** | Run a clear, eligible plan. Pause for unresolved product questions, risky changes, existing edits, unverified conditions or explicit test approval. |
-| **Settings** | Choose Economy, Balanced or Quality. Set a quota reserve, launch limit, verification command or model override. Exclude providers by unchecking them. |
-| **Stop queue** | Stop tracking and prevent future steps. Stop a running turn directly in the agent's Orca chat. |
+| Auto | Fit the expected workload, weigh headroom and reset time, and minimize account changes. |
+| Economy | Prefer the nearest limiting reset with enough headroom. |
+| Balance | Prefer the most remaining quota. |
+| Performance | Weigh available capacity, model characteristics and historical duration. |
+| Priority | Follow the account order. Use the arrow to move a member up. |
+| Protect reserves | Give higher priority to accounts with less protected capacity. |
+| Custom | Apply ordered tie breakers for reset, weekly reset, short windows, remaining allowance, current login or account order. |
 
-## How it works
+Governor keeps the current account across related steps when it has enough capacity. It reserves 10% by default and uses the higher of the shared and per-account floors. The reserve controls new launches and cannot cap a turn already running. The default budget is three implementation launches including retries and handoffs. Planning calls consume separate usage.
 
-- **Discovery.** The worker uses the installed Orca CLI's `agent installed`, `agent models` and `account list` results. It considers only detected providers. The model picker uses reported IDs and efforts. A missing catalog can use provider defaults only after review. Login, plan and per-model entitlements can still affect launch. Local folders and Git worktrees are supported. SSH, WSL and paired-server workspaces are excluded.
-- **Planning.** Auto looks for a system `codex`, `claude` or `agy` executable with a usable quota reading. An Orca-managed installation alone may not expose a separate planner executable. Planner commands run in an empty temporary folder, using Codex read-only execution, Claude with tools disabled, or Antigravity plan mode. They use their own configured login and default model, which may differ from Orca. Select **Local rules** to draft without an AI request. If an automatic plan cannot be generated, a local draft requires review. Ask needs a working planner.
-- **Routing.** A deterministic score combines the type of work, estimated impact, model-family heuristics, available effort levels and remaining quota. Past local check outcomes contribute after three comparable runs. The score is a preference, not a benchmark. Defaults reserve 10% of known usage windows and allow three implementation launches, including retries. The tightest current usage window wins. An unavailable reading stays unknown. Planning calls count toward your provider's usage separately. A reserve prevents new launches and cannot stop a turn already spending tokens.
-- **Scheduling.** One writer runs at a time per workspace. The plugin groups steps with shared target files and honors the launch limit. Other local workspaces can proceed independently. Existing agents, changed paths in peer worktrees, in-flight file claims and stale plans can block new work. File overlap is a heuristic and cannot prove semantic independence. Re-plan after resolving a conflict.
-- **Tracking.** Governor starts a new structured chat using `orca agent launch`, then reads only that job's responses. The prompt requests a bounded report tied to the run and step. An unconfirmed launch, fallback to a terminal or missing completion record requires inspection in Orca. There is no automatic replay. On restart a previously active job requires review before more work. Fifteen minutes without visible progress or repeated failed tools holds the queue. A failed check can trigger at most one retry per step using a different route, subject to risk and budget.
-- **Verification.** Git worktrees default to a whitespace check on tracked, staged and unstaged changes. Other folders default to report review. Choose a detected test command in Settings for independent verification. Available presets include Node, npm, Cargo, Go, pytest and Orca plugin tests. The optional **Reproduce first** setting runs the selected suite before editing and skips the coding agent if it is already green. Use it for a known failing reproducer. A passing suite alone does not establish that a new feature exists. Agent claims are kept separate from local results. Save a report to review both.
+</details>
+
+## How decisions are made
+
+**Forecasts are estimates.** A new route starts with a complexity allowance of 1–8 percentage points. After three qualifying observations for a task kind, provider, model, effort, account and window type, Governor uses the upper quartile of up to 12 recent observations. It discards resets, stale readings, account changes and detected overlapping work. Provider lag or unobserved activity on other machines can affect readings. Local verification history and task duration influence future routing. Model family heuristics are estimates of suitability.
+
+**Verification** separates agent claims from independent results. Agents are asked to run relevant checks. The default Git check looks for whitespace errors on tracked changes. A self-report alone never earns a verified pass. In a trusted workspace, enable **Settings → Allow automatic test selection and execution here** once to let Governor choose an available Orca, npm, Cargo, Go, pytest or Node suite. This runs local project code. Alternatively, choose a specific check for review. **Reproduce first** skips implementation when a selected bug reproducer already passes.
+
+**Scheduling** serializes writes in each workspace. Separate local workspaces can progress independently. Governor checks for overlapping paths in related worktrees and accounts for other Governor jobs when estimating available quota. File overlap cannot detect every design conflict.
+
+## Recovery
+
+- **Saved progress** shows the Git revision, changed paths and the next step. Agents receive the original goal, decisions, bounded verification evidence and remaining work. A checkpoint does not copy files or create a commit.
+- **Continue** starts at an unsent step after checking the Git state, branch, conflicts, permissions and available quota. **Reconnect** resumes observation of an existing confirmed chat without opening a duplicate.
+- A failed step gets at most one alternative attempt after review of the failure and budget. A quota handoff requires an ended step with a matching limit report, an exhausted account confirmed by Orca, switching permission and remaining budget. Sensitive runs do not automatically hand off on failure. A missing launch acknowledgment or fallback to a terminal requires inspection in Orca.
+- Repeated failed tools or 15 minutes without visible progress hold the queue. **Stop queue** stops tracking and further dispatches. Stop the live turn in its Orca chat.
 
 ## Access and privacy
 
-This is an independent community plugin with a **trusted Node worker**. It runs with the same OS permissions as the local user. Its Orca grants are `workspace:read`, `agent:read`, `agent:launch` and `storage:own`. It contributes one panel and a status item for active goals. It never adds global hooks or changes other agents' settings.
+Governor is an independent community plugin. Its trusted Node worker runs with the local user's OS permissions. Orca grants `workspace:read`, `agent:read`, `agent:launch` and `storage:own`. It installs no global hooks or proxy. The worker uses the local Orca CLI for discovery, account selection and agent launches. It keeps masked labels and opaque keys for routing and does not store raw account records or sign-in secrets. No developer service or analytics endpoint is involved.
 
-Opening the panel queries Orca for workspaces and provider availability. Discovery may cause Orca to refresh providers. The project summary uses file names, recognized package dependencies and Git metadata. The planner receives the submitted goal, technology names, relevant file names and check options. It does not automatically receive source file bodies. A launched coding agent has its normal project permissions and can read files and use tools. Its calls and planning calls can cost tokens or money. Follow your provider's data rules. Keep secrets out of prompts. Command-line arguments may be visible to local processes.
+Without a group, planning can use a system `codex`, `claude` or `agy` executable with its own login and default model. It receives your goal, stack, file names and check options. Source file bodies are not automatically attached. With a group, Governor prepares a local draft and the authorized coding agent examines the project and chooses the implementation. Agent calls can cost money or tokens and are subject to provider terms. Command arguments may be visible to other local processes. Keep secrets out of prompts.
 
-The worker launches local processes directly without a shell. Only select project checks you trust, as tests can execute repository code. Plans, original prompts, status, short result excerpts and recent verification statistics are in Orca's local plugin storage. **Settings → Clear local history** removes the current workspace's Governor history. It leaves Orca chats, provider records, project files, saved reports and user preferences intact. No separate analytics, tracking service, developer API key or paid feature unlock is included.
+**Settings → Clear history** deletes Governor's saved plan, run history and statistics for the current workspace. It preserves account groups, preferences, existing Orca chats and exported files.
 
 ## Development
 
-The runtime has no third-party package dependencies. Orca loads the TypeScript worker and HTML panel directly. Use Node 22+ and the matching Orca CLI.
+Orca loads the TypeScript worker and HTML panel directly. There are no third-party runtime dependencies. Use the matching Orca CLI and Node 22.18 or later. For the optional UI and type checks, install local development tools with `npm install --no-save --no-package-lock typescript@5.9 @types/node@22 jsdom@26`.
 
 ```sh
 orca plugin types .
 orca plugin validate .
 orca plugin check .
 orca plugin test .
-orca plugin inspect .
+npx tsc -p .
+node tests/panel.mjs
 ```
 
-Tests use simulated launch receipts, a mock plugin host and disposable local projects. They include real Git checks and passing and failing Node tests. No live agent is launched by the tests. For type checking, use TypeScript 5.9 and `@types/node` 22 with `tsc -p .`. Local development files and generated typings are ignored by Git.
+Tests use mock launch receipts, simulated account changes, the Orca test host, disposable Git projects and real passing and failing Node tests. They make no paid model calls and never switch a real login. Unload the development folder before installing a release.
 
 [MIT license](LICENSE) · [Report a problem](https://github.com/probakcha/orca-governor/issues)

@@ -3,7 +3,7 @@ import assert from 'node:assert/strict'
 import * as worker from './worker.ts'
 import { active, preferences, initialBook } from './types.ts'
 import type { Context, Source, Provider, Run } from './types.ts'
-import { start, tick, progress, stop } from './engine.ts'
+import { start, tick, progress, stop, recover } from './engine.ts'
 import type { Port } from './engine.ts'
 import { localPlan, prepare, parseResult } from './planning.ts'
 
@@ -108,6 +108,9 @@ function setup(options: { two?: boolean; limit?: number; review?: boolean; risk?
     run,
     launches,
     log,
+    setResponse: (value: unknown) => {
+      response = value
+    },
     fail: () => {
       pass = false
     },
@@ -127,6 +130,7 @@ function setup(options: { two?: boolean; limit?: number; review?: boolean; risk?
               'GOVERNOR_RESULT ' +
               JSON.stringify({
                 run: r.id,
+                attempt: r.lastDispatch,
                 part: r.index + 1,
                 status,
                 summary: 'Finished.',
@@ -318,4 +322,220 @@ test('editing an already-dirty file invalidates a preview even if the path list 
   w.p.context.dirtyStamp = 'before'
   w.c.dirtyStamp = 'after'
   await assert.rejects(() => w.start(), /CHANGED/)
+})
+
+test('a checkpoint continues the next part only after quota is restored', async () => {
+  const x = setup({ two: true })
+  await x.start()
+  x.agents[0].remaining = 1
+  x.c.dirty = ['src/a.ts']
+  x.c.dirtyStamp = 'first'
+  await x.tick()
+  const r = x.run()
+  assert.equal(r.recovery, 'checkpoint')
+  assert.equal(r.checkpoint?.next, 1)
+  assert.equal(r.launches, 1)
+  await assert.rejects(recover(x.port, x.s, x.b, r.id), /NO_ROUTE/)
+  x.agents[0].remaining = 75
+  x.c.dirtyStamp = 'changed'
+  await assert.rejects(recover(x.port, x.s, x.b, r.id), /CHANGED/)
+  x.c.dirtyStamp = 'first'
+  x.c.concurrent = 1
+  await assert.rejects(recover(x.port, x.s, x.b, r.id), /BUSY/)
+  x.c.concurrent = 0
+  await recover(x.port, x.s, x.b, r.id)
+  assert.equal(x.launches.length, 2)
+  assert.equal(r.index, 1)
+  assert.match(x.launches[1].at(-1)!, /part 2\/2/)
+  assert.match(x.launches[1].at(-1)!, /src\/a.ts/)
+  await assert.rejects(recover(x.port, x.s, x.b, r.id), /STALE_PLAN/)
+  await x.tick()
+  assert.equal(r.phase, 'passed')
+})
+test('reattach to the same working chat without another launch, including a v1 receipt', async () => {
+  const x = setup()
+  await x.start()
+  await x.tick('working')
+  const r = x.run()
+  stop(r)
+  assert.equal(r.recovery, 'session')
+  await recover(x.port, x.s, x.b, r.id)
+  assert.equal(x.launches.length, 1)
+  assert.equal(r.phase, 'running')
+  delete r.lastDispatch
+  await x.tick()
+  assert.equal(r.phase, 'passed')
+  assert.equal(x.launches.length, 1)
+})
+test('unconfirmed launches cannot use continuation and old reports cannot finish a retry', async () => {
+  const x = setup()
+  x.port.call = async () => {
+    throw Error('TIMEOUT')
+  }
+  await x.start()
+  await assert.rejects(recover(x.port, x.s, x.b, x.run().id), /STALE_PLAN/)
+  const y = setup()
+  await y.start()
+  const r = y.run()
+  const stale = JSON.stringify({
+    run: r.id,
+    part: 1,
+    attempt: r.lastDispatch,
+    status: 'done',
+    checks: ['ok']
+  })
+  assert.equal(parseResult('GOVERNOR_RESULT ' + stale, r).status, 'done')
+  y.fail()
+  await y.tick()
+  assert.equal(parseResult('GOVERNOR_RESULT ' + stale, r).status, 'unknown')
+  assert.equal(
+    progress({
+      entries: [
+        { kind: 'message', role: 'assistant', text: stale },
+        { kind: 'message', role: 'user', text: 'new' }
+      ]
+    }).message,
+    ''
+  )
+})
+test('an account gate failure consumes no launches and does not replay automatically', async () => {
+  const x = setup()
+  x.port.permit = async () => {
+    throw Error('PROVIDER_BUSY')
+  }
+  await x.start()
+  const r = x.run()
+  assert.equal(r.launches, 0)
+  assert.equal(r.recovery, 'checkpoint')
+  await x.tick('working')
+  assert.equal(x.launches.length, 0)
+  x.port.permit = async (_, __, send) => send()
+  await recover(x.port, x.s, x.b, r.id)
+  assert.equal(r.launches, 1)
+})
+test('no resubmission after transport disappears, reattach only on a confirmed chat', async () => {
+  const x = setup()
+  await x.start()
+  const call = x.port.call
+  x.port.call = async () => {
+    throw Error('SESSION_LOST')
+  }
+  for (let i = 0; i < 4; i++) await x.tick()
+  const r = x.run()
+  assert.equal(r.phase, 'unknown')
+  assert.equal(r.recovery, 'session')
+  x.port.call = call
+  x.setResponse({ state: 'done', entries: [] })
+  await assert.rejects(recover(x.port, x.s, x.b, r.id), /NOT_CONFIRMED/)
+  assert.equal(x.launches.length, 1)
+})
+test('incomplete, conflicting or altered projects are not automatically resumed', async () => {
+  for (const key of ['incomplete', 'revision', 'branch', 'overlap', 'git']) {
+    const x = setup({ two: true })
+    await x.start()
+    x.agents[0].remaining = 0
+    await x.tick()
+    x.agents[0].remaining = 96
+    if (key === 'incomplete') x.c.incomplete = true
+    if (key === 'revision') x.c.revision = 'different'
+    if (key === 'branch') x.s.branch = 'different'
+    if (key === 'overlap') x.c.overlap = ['guide.md']
+    if (key === 'git') x.c.git = false
+    await assert.rejects(recover(x.port, x.s, x.b, x.run().id), /CHANGED|STALE_PLAN|BUSY/)
+    assert.equal(x.launches.length, 1)
+  }
+})
+test('untrusted rate limit claims, blocked results and absent evidence never trigger retries', async () => {
+  for (const status of ['limited', 'blocked', 'unknown']) {
+    const x = setup({ two: true })
+    await x.start()
+    await x.tick('done', status)
+    assert.equal(x.run().phase, 'review')
+    assert.equal(x.launches.length, 1)
+  }
+})
+test('suspended operations respect cancellation on a working turn', async () => {
+  const x = setup({ two: true })
+  await x.start()
+  x.cancel()
+  await x.tick('working')
+  assert.equal(x.run().phase, 'stopped')
+  assert.equal(x.launches.length, 1)
+})
+test('handoff sends decisions, pending work and observed evidence, never account identifiers', async () => {
+  const x = setup({ two: true })
+  await x.start()
+  const r = x.run()
+  x.c.dirty = ['orders.ts']
+  x.setResponse({
+    state: 'done',
+    entries: [
+      {
+        kind: 'message',
+        role: 'assistant',
+        text:
+          'GOVERNOR_RESULT ' +
+          JSON.stringify({
+            run: r.id,
+            attempt: r.lastDispatch,
+            part: 1,
+            status: 'done',
+            checks: ['3 rows'],
+            summary: 'exported',
+            decisions: ['Keep sort order', 'token=sample-credential'],
+            next: 'Write an example'
+          })
+      }
+    ]
+  })
+  await tick(x.port, x.s, x.b)
+  assert.equal(x.launches.length, 2)
+  const prompt = x.launches[1].at(-1)!
+  assert.match(prompt, /Keep sort order/)
+  assert.match(prompt, /Write an example/)
+  assert.match(prompt, /orders\.ts/)
+  assert.doesNotMatch(prompt, /sample-credential|activeAccountId/)
+})
+test('one-time project test consent chooses the correct suite without future procedural questions', () => {
+  const x = setup({ review: true })
+  const plan = prepare(
+    {
+      goal: x.p.plan.goal,
+      source: x.s,
+      mode: 'auto',
+      lang: 'en',
+      policy: preferences({ autoCheck: true }),
+      providers: x.agents,
+      context: { ...x.c, checks: ['diff', 'node', 'orca', 'npm'] },
+      planners: [],
+      stats: []
+    },
+    x.p.plan
+  )
+  assert.equal(plan.policy.check, 'orca')
+  assert.deepEqual(plan.reviews, [])
+})
+
+test('durable handoff precedes dispatch and a pending receipt cannot start twice after restart', async () => {
+  const x = setup({ two: true })
+  const stored: Run[] = []
+  const save = x.port.save
+  x.port.save = async (s, b) => {
+    stored.push(structuredClone(b.run!))
+    await save(s, b)
+  }
+  await x.start()
+  await x.tick()
+  const waiting = stored.findIndex(
+    (r) => r.phase === 'checking' && r.checkpoint?.next === 1 && r.recovery === 'checkpoint'
+  )
+  const sending = stored.findIndex((r) => r.phase === 'launching' && r.index === 1)
+  assert.ok(waiting >= 0 && waiting < sending)
+  assert.equal(stored[waiting].results[0].summary, 'Finished.')
+  assert.equal(stored[sending].recovery, undefined)
+  x.b.run = stored[sending]
+  await x.tick()
+  assert.equal(x.run().phase, 'unknown')
+  await assert.rejects(recover(x.port, x.s, x.b, x.run().id), /STALE_PLAN/)
+  assert.equal(x.launches.length, 2)
 })
