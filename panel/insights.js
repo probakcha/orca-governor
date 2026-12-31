@@ -19,7 +19,8 @@ window.createGovernorInsights = function ({ t, esc, request, errorText, analyze,
     wait = false,
     find = '',
     saving = false,
-    filters = false
+    filters = false,
+    pending = null
   const num = (n) => (n == null ? '—' : Number(n).toLocaleString(language))
   const time = (ms) =>
     ms == null
@@ -136,16 +137,12 @@ window.createGovernorInsights = function ({ t, esc, request, errorText, analyze,
   function header() {
     const ws = scope === 'workspace'
     return (
-      '<div class="ig-controls">' +
-      control(
-        'scope',
-        t('표시 범위', 'Scope'),
-        [
-          ['governor', t('Governor만', 'Governor only')],
-          ['workspace', t('작업 공간 전체', 'All workspace sessions')]
-        ],
-        scope
-      ) +
+      '<div class="ig-top"><div class="ig-scope" role="group" aria-label="' +
+      t('표시 범위', 'Scope') +
+      '">' +
+      btn('scope', t('Governor만', 'Governor only'), 'governor', !ws) +
+      btn('scope', t('작업 공간 전체', 'Workspace'), 'workspace', ws) +
+      '</div>' +
       control(
         'days',
         t('기간', 'Period'),
@@ -557,22 +554,144 @@ window.createGovernorInsights = function ({ t, esc, request, errorText, analyze,
       '</div>'
     )
   }
+  const effortName = (x) => x || t('추론 수준 미확인', 'Effort unknown')
+  const agentName = (id) =>
+    ({ codex: 'Codex', claude: 'Claude Code', antigravity: 'Antigravity' })[id] || id
+  const pair = (s) => [s.model || t('모델 미확인', 'Unknown model'), effortName(s.effort)].join(' · ')
+  function fileConsent() {
+    const helper = t(
+      '현재 작업 공간에 해당하는 Codex·Claude·Antigravity 세션 파일에서 모델, 추론 수준, 토큰을 확인합니다. 파일에는 대화 내용도 들어 있습니다. 본문은 저장하거나 전송하지 않습니다.',
+      'Reads model, effort and usage from local Codex, Claude and Antigravity files for this workspace. Files may contain messages. Their text is never saved or sent by Governor.'
+    )
+    const action = data.enabled
+      ? t('이 작업 공간에서 끄기', 'Turn off here')
+      : t('이 작업 공간에서 허용', 'Allow in this workspace')
+    const heading = data.enabled
+      ? t('로컬 모델 정보 사용 중', 'Local model details on')
+      : t('로컬 모델 정보 켜기', 'Show local model details')
+    return details(
+      esc(heading),
+      hint(helper) +
+        btn(
+          'session-details',
+          action,
+          data.enabled ? 'off' : 'on',
+          null,
+          data.enabled ? 'bare danger' : 'ig-ai'
+        ),
+      'ig-permission'
+    )
+  }
+  function sessionCard(x) {
+    const agent = agentName(x.agent)
+    const parts = x.parts || []
+    const confirmed = x.source === 'provider'
+    const changing = x.changes > 0
+    const origin = confirmed
+      ? t('기록 확인', 'Recorded')
+      : x.source === 'assigned'
+        ? t('Governor 배정', 'Assigned by Governor')
+        : t('미확인', 'Unknown')
+    const title = x.model || t('모델 미확인', 'Model unknown')
+    const labels = [
+      agent,
+      x.effort ? t('추론 ' + x.effort, x.effort + ' effort') : x.model ? effortName('') : '',
+      changing
+        ? t('변경 ' + x.changes + '회', x.changes === 1 ? '1 change' : x.changes + ' changes')
+        : ''
+    ]
+    const summary =
+      '<span class="ig-receipt"><span class="ig-receipt-top"><strong>' +
+      esc(title) +
+      '</strong><b>' +
+      esc(tokens(x)) +
+      '</b></span>' +
+      '<span class="ig-receipt-sub">' +
+      esc(labels.filter(Boolean).join(' · ')) +
+      '</span><small>' +
+      esc(
+        [
+          stamp(x.at),
+          origin,
+          x.governor && confirmed ? 'Governor' : '',
+          x.running ? t('실행 중', 'Running') : ''
+        ]
+          .filter(Boolean)
+          .join(' · ')
+      ) +
+      '</small></span>'
+    let inner = changing
+      ? line(t('최근 설정', 'Latest settings'), pair(x))
+      : line(t('모델과 추론 수준', 'Model and effort'), pair(x))
+    if (confirmed && x.assigned)
+      inner += line(t('Governor 배정', 'Assigned by Governor'), pair(x.assigned))
+    if (x.messages != null) inner += line(t('메시지', 'Messages'), num(x.messages))
+    if (changing || parts.length > 1) {
+      inner +=
+        '<h3>' +
+        t('설정별 사용량', 'Usage by setting') +
+        '</h3>' +
+        parts.map((p) => line(pair(p), tokens(p))).join('')
+    }
+    if (confirmed && x.partial)
+      inner += hint(
+        t(
+          '기록이 불완전해 설정별 토큰을 확정하지 않았습니다.',
+          'Incomplete records prevent a reliable token split.'
+        )
+      )
+    if (confirmed && !x.partial && parts.some((p) => p.tokens != null)) {
+      inner += line(t('로컬 기록 합계', 'Local record total'), tokens(x))
+      if (x.rawTokens != null && x.rawTokens !== x.tokens)
+        inner += line(t('Orca 집계', 'Orca total'), tokens({ tokens: x.rawTokens }))
+      if (x.agent === 'antigravity')
+        inner += hint(
+          t(
+            '총합이 없으면 입력과 출력을 더합니다. 캐시 읽기는 다시 더하지 않습니다.',
+            'If no total is reported, input and output are summed. Cache reads are never added twice.'
+          )
+        )
+    }
+    if (!confirmed)
+      inner += hint(
+        x.source === 'assigned'
+          ? t(
+              'Governor가 실행할 때 선택한 값입니다. 실제 세션 중 변경된 값은 확인되지 않았습니다.',
+              'Governor requested these settings at launch. Changes during the session are unknown.'
+            )
+          : data.enabled
+            ? t(
+                '일치하는 로컬 기록에서 설정을 확인할 수 없습니다.',
+                'No matching local record provided the settings.'
+              )
+            : t(
+                '이 세션의 모델을 확인하려면 로컬 모델 정보를 켜세요.',
+                'Turn on local model details to look up this session.'
+              )
+      )
+    return details(summary, '<div class="ig-list">' + inner + '</div>', 'ig-session')
+  }
   function sessions() {
+    if (data.historyError) return fileConsent() + hint(errorText('NO_HISTORY'))
+    const models = data.models || []
     return (
+      fileConsent() +
       '<div class="ig-metrics">' +
       metric(
         t('로컬 세션', 'Local sessions'),
         num(data.total),
-        t('최근 활동 기준', 'By last activity')
+        t('모델 확인 ', 'Identified ') + fraction(data.identified || 0, data.total)
       ) +
       metric(t('세션 누적 토큰', 'Session totals'), num(data.tokens), covered(data.known, data.total)) +
       '</div>' +
-      hint(
-        t(
-          '이 기간에 활동한 세션의 전체 누적량입니다. Governor와 겹칠 수 있어 따로 표시하며, 성과 평가·라우팅에는 사용하지 않습니다.',
-          'Lifetime totals for sessions active in this period. Includes possible Governor overlap. This view stays separate from ratings and routing.'
-        )
-      ) +
+      (data.limited
+        ? hint(
+            t(
+              '읽기 한도에 도달해 일부 기록은 확인하지 못했습니다.',
+              'A read limit left some details unavailable.'
+            )
+          )
+        : '') +
       (data.truncated
         ? hint(
             t(
@@ -582,39 +701,43 @@ window.createGovernorInsights = function ({ t, esc, request, errorText, analyze,
           )
         : '') +
       (data.total
-        ? '<h3>' +
-          t('제공자별 세션', 'Sessions by provider') +
-          '</h3>' +
-          data.providers
-            .map((x) => line(x.agent, num(x.sessions) + t('개 · ', ' sessions · ') + tokens(x)))
-            .join('') +
+        ? (models.length
+            ? details(
+                esc(t('모델별 토큰', 'Tokens by model')),
+                models
+                  .map((r) => line([agentName(r.agent), pair(r)].filter(Boolean).join(' · '), tokens(r)))
+                  .join('') +
+                  hint(
+                    t(
+                      '모델과 사용량이 함께 확인된 기록만 집계합니다.',
+                      'Only calls with recorded models and usage are included.'
+                    )
+                  ) +
+                  (data.modelsTrimmed
+                    ? hint(
+                        t('토큰이 많은 40개 조합만 표시합니다.', 'Showing the 40 largest combinations.')
+                      )
+                    : '')
+              )
+            : '') +
+          details(
+            t('제공자별 세션', 'Sessions by provider'),
+            data.providers
+              .map((x) =>
+                line(agentName(x.agent), num(x.sessions) + t('개 · ', ' sessions · ') + tokens(x))
+              )
+              .join('')
+          ) +
           '<h3>' +
           t('최근 활동', 'Recent activity') +
           '</h3>' +
-          data.sessions
-            .map(
-              (x) =>
-                '<div class="ig-session">' +
-                line(x.agent + (x.governor ? ' · Governor' : ''), tokens(x)) +
-                '<small>' +
-                esc(
-                  [
-                    stamp(x.at),
-                    x.running ? t('실행 중', 'Running') : '',
-                    x.messages == null ? '' : t('메시지 ' + x.messages + '개', x.messages + ' messages')
-                  ]
-                    .filter(Boolean)
-                    .join(' · ')
-                ) +
-                '</small></div>'
-            )
-            .join('') +
+          data.sessions.map(sessionCard).join('') +
           paging(data.total, 12)
         : hint(t('이 기간에 확인된 세션이 없습니다.', 'No sessions found in this period.'))) +
       hint(
         t(
-          'Orca에서 제공한 로컬 세션만 표시합니다. 제목은 보관하지 않으며 모델과 추론 수준은 이 목록에 제공되지 않습니다.',
-          'Only local sessions listed by Orca appear. Titles are not retained. The list omits model and effort details.'
+          '마지막 활동이 이 기간에 속한 세션의 누적량입니다. Governor 합계, AI 분석, 자동 선택과 별도로 표시합니다.',
+          'Lifetime usage for sessions active during this period. Kept separate from Governor totals, AI reports and routing.'
         )
       )
     )
@@ -680,6 +803,7 @@ window.createGovernorInsights = function ({ t, esc, request, errorText, analyze,
     })
   }
   function reset() {
+    pending?.abort()
     ++serial
     scope = 'governor'
     days = 30
@@ -709,10 +833,12 @@ window.createGovernorInsights = function ({ t, esc, request, errorText, analyze,
   async function refresh() {
     if (!root.open || !workspace) return
     const id = ++serial
+    pending?.abort()
+    pending = new AbortController()
     if (!data) paint()
     content.setAttribute('aria-busy', 'true')
     try {
-      const next = await request('insights', { scope, days, kind, role, offset, find })
+      const next = await request('insights', { scope, days, kind, role, offset, find }, pending.signal)
       if (id !== serial || !root.open) return
       data = next
       offset = next.offset
@@ -729,7 +855,10 @@ window.createGovernorInsights = function ({ t, esc, request, errorText, analyze,
         paint(errorText(e.message))
       }
     } finally {
-      if (id === serial) content.removeAttribute('aria-busy')
+      if (id === serial) {
+        pending = null
+        content.removeAttribute('aria-busy')
+      }
     }
   }
   function jump(id) {
@@ -748,6 +877,7 @@ window.createGovernorInsights = function ({ t, esc, request, errorText, analyze,
   root.addEventListener('toggle', () => {
     if (root.open) void refresh()
     else {
+      pending?.abort()
       ++serial
       scope = 'governor'
       data = null
@@ -766,7 +896,6 @@ window.createGovernorInsights = function ({ t, esc, request, errorText, analyze,
   content.addEventListener('change', (e) => {
     const field = e.target.dataset.igField
     if (!field) return
-    if (field === 'scope') scope = e.target.value
     if (field === 'days') days = Number(e.target.value)
     if (field === 'kind') kind = e.target.value
     if (field === 'role') role = e.target.value
@@ -780,6 +909,15 @@ window.createGovernorInsights = function ({ t, esc, request, errorText, analyze,
     if (!el || el.disabled) return
     const { ig: action, value } = el.dataset
     const w = workspace
+    if (action === 'scope') {
+      if (value === scope) return
+      scope = value
+      find = ''
+      offset = 0
+      data = report = null
+      await refresh()
+      return
+    }
     if (action === 'tab') {
       view = value
       find = ''
@@ -795,6 +933,14 @@ window.createGovernorInsights = function ({ t, esc, request, errorText, analyze,
       find = ''
     }
     try {
+      if (action === 'session-details') {
+        saving = true
+        controls()
+        const enabled = value === 'on'
+        await request('sessionDetails', { enabled, consent: enabled })
+        if (w !== workspace) return
+        data = null
+      }
       if (action === 'alias' || action === 'vote') {
         const row = el.closest('[data-id]')
         const payload =

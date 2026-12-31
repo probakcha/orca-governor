@@ -57,9 +57,7 @@
   font-variant-numeric: tabular-nums;
   container-type: inline-size;
 }
-#insightBody [aria-busy='true'] {
-  cursor: progress;
-}
+
 #insightBody button,
 #insightBody select,
 #insightBody input {
@@ -89,9 +87,7 @@
   flex: 1;
   max-width: 100%;
 }
-.ig-controls select[data-ig-field='scope'] {
-  flex: 1.65;
-}
+
 .ig-tabs {
   margin: 10px 0 0;
   background: var(--muted);
@@ -283,9 +279,6 @@
   }
   .ig-controls {
     flex-wrap: wrap;
-  }
-  #insightBody .ig-controls select[data-ig-field='scope'] {
-    flex-basis: 100%;
   }
 }
 body {
@@ -993,5 +986,105 @@ a {
   }
   .provider .meter {
     display: none;
+  }
+}
+#insightBody .ig-top {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  flex-wrap: wrap;
+}
+#insightBody .ig-scope {
+  flex: 1 1 auto;
+  display: flex;
+  padding: 3px;
+  gap: 2px;
+  background: var(--muted);
+  border-radius: 9px;
+}
+#insightBody .ig-scope button {
+  padding: 4px 6px;
+  flex: 1 0 auto;
+  min-height: 26px;
+  color: var(--sub);
+  border: 1px solid transparent;
+}
+#insightBody .ig-scope [aria-pressed='true'] {
+  color: var(--teal);
+  background: var(--card);
+  border-color: var(--line);
+  box-shadow: 0 1px 2px #00000008;
+}
+#insightBody .ig-top select {
+  width: auto;
+  flex: none;
+  max-width: 32%;
+}
+#insightBody .ig-session {
+  padding: 0;
+}
+#insightBody .ig-session > summary {
+  padding: 11px 2px;
+  gap: 10px;
+}
+#insightBody .ig-receipt {
+  flex: 1;
+  min-width: 0;
+}
+.ig-receipt-top {
+  display: flex;
+  gap: 12px;
+  justify-content: space-between;
+  align-items: baseline;
+}
+.ig-receipt-top strong {
+  font-size: 12.5px;
+  letter-spacing: -0.01em;
+}
+.ig-receipt-top b {
+  text-align: right;
+  font-size: 11.5px;
+  font-weight: 620;
+}
+.ig-receipt-sub {
+  display: block;
+  color: var(--teal);
+  font-weight: 540;
+  font-size: 11.5px;
+  margin: 2px 0;
+}
+.ig-permission summary {
+  font-size: 11.5px;
+  color: var(--teal);
+}
+.ig-session .ig-list {
+  margin-top: 0;
+}
+.ig-session .ig-kv {
+  gap: 8px;
+}
+.ig-session .ig-kv b {
+  max-width: 62%;
+}
+#insightBody[aria-busy='true'] {
+  cursor: progress;
+}
+@container (max-width:355px) {
+  #insightBody .ig-scope {
+    flex-basis: 100%;
+  }
+  #insightBody .ig-top select {
+    flex: 1;
+    max-width: 100%;
+  }
+}
+@container (max-width:252px) {
+  #insightBody .ig-scope button {
+    flex: 1 1 auto;
+    padding: 4px;
+  }
+  .ig-receipt-top {
+    flex-wrap: wrap;
+    gap: 1px 9px;
   }
 }

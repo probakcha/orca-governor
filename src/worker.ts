@@ -29,6 +29,7 @@ import type { Activity } from './activity.ts'
 import { period, reportData, reportPrompt, since } from './insights.ts'
 import { workspaceView } from './meter.ts'
 import { Journal } from './journal.ts'
+import { detailKey, readSessionDetails } from './session-files.ts'
 
 const fingerprint = (s: Source) =>
   createHash('sha256')
@@ -363,15 +364,61 @@ export default function activate(orca: OrcaWorkerApi) {
     return getProviders(s, x.fresh === true)
   })
   on('book', async (x) => load(await focused(str(x.workspace))))
-  on('insights', async (x) => {
+  const scans = new Map<string, AbortController>()
+  const consentFor = async (key: string) => (await orca.storage.get(detailKey(key))) === true
+  on('sessionDetails', async (x) => {
+    if (!str(x.workspace)) throw Error('FOCUS_CHANGED')
+    const s = await focused(str(x.workspace)),
+      key = fingerprint(s)
+    if (typeof x.enabled !== 'boolean' || (x.enabled && x.consent !== true))
+      throw Error('SESSION_CONSENT')
+    const enable = x.enabled
+    if (enable && !historyAllowed()) throw Error('NO_HISTORY')
+    if (!enable) scans.get(key)?.abort()
+    return guard(s, async () => {
+      await focused(key)
+      if (enable) await orca.storage.set(detailKey(key), true)
+      else await orca.storage.delete(detailKey(key))
+      return { enabled: enable }
+    })
+  })
+  on('insights', async (x, signal) => {
     if (!str(x.workspace)) throw Error('FOCUS_CHANGED')
     const s = await focused(str(x.workspace)),
       key = fingerprint(s)
     if (x.scope === 'workspace') {
-      const raw = await sessionList(s)
+      const start = since(period(x.days))
+      let raw: unknown
+      try {
+        raw = await sessionList(s)
+      } catch (e) {
+        // Keep the opt-out available even when the host loses history access.
+        if (!(e instanceof Error && e.message === 'NO_HISTORY') || !(await consentFor(key))) throw e
+        await focused(key)
+        return { scope: 'workspace', enabled: true, offset: 0, historyError: true }
+      }
       const book = await journal.read(key)
       await focused(key)
-      const view = workspaceView(raw, s.id, book.rows, since(period(x.days)))
+      let details
+      if (await consentFor(key)) {
+        scans.get(key)?.abort()
+        const ctrl = new AbortController()
+        scans.set(key, ctrl)
+        const abort = () => ctrl.abort()
+        signal.addEventListener('abort', abort, { once: true })
+        try {
+          if (signal.aborted) throw Error('ABORTED')
+          await focused(key)
+          if (ctrl.signal.aborted || !(await consentFor(key))) throw Error('ABORTED')
+          details = await readSessionDetails(raw, s.id, s.path, ctrl.signal, undefined, start)
+          if (ctrl.signal.aborted || !(await consentFor(key))) throw Error('ABORTED')
+          await focused(key)
+        } finally {
+          signal.removeEventListener('abort', abort)
+          if (scans.get(key) === ctrl) scans.delete(key)
+        }
+      }
+      const view = workspaceView(raw, s.id, book.rows, start, Date.now(), details)
       const offset = Number.isSafeInteger(x.offset)
         ? Math.max(0, Math.min(Number(x.offset), view.sessions.length))
         : 0

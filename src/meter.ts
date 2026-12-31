@@ -1,4 +1,7 @@
 import { list, object, safeId, safeModel, str } from './types.ts'
+import { localKey } from './session-files.ts'
+import type { SessionDetails } from './session-files.ts'
+import type { ModelSlice } from './session-metadata.ts'
 import type { Activity } from './activity.ts'
 import type { ProcessResult } from './local.ts'
 
@@ -146,9 +149,9 @@ export function workspaceView(
   workspace: string,
   rows: Activity[],
   start: number,
-  now = Date.now()
+  now = Date.now(),
+  local?: SessionDetails
 ) {
-  const seen = new Set<string>()
   const sessions: {
     agent: string
     at: number
@@ -156,36 +159,105 @@ export function workspaceView(
     running: boolean
     messages: number | null
     governor: boolean
+    model: string
+    effort: string
+    parts: ModelSlice[]
+    changes: number
+    source: 'provider' | 'assigned' | 'unknown'
+    rawTokens: number | null
+    assigned?: { model: string; effort: string }
+    partial?: boolean
   }[] = []
-  const attempts = new Set(rows.filter((r) => r.stage === 'execute').map((r) => r.agent + '|' + r.id))
+  const attempts = new Map(
+    rows.filter((r) => r.stage === 'execute').map((r) => [localKey(r.agent, r.id), r])
+  )
+  const markers = new Map<string, Set<string>>()
+  const records = new Map<
+    string,
+    {
+      agent: string
+      at: number
+      running: boolean
+      messages: number | null
+      tokens: number | null
+      labels: Set<string>
+    }
+  >()
   for (const item of list(object(raw).sessions).slice(0, 200)) {
-    const row = object(item)
-    const agent = str(row.agent, 128),
-      id = str(row.sessionId, 512)
-    const at = row.updatedAt
+    const r = object(item),
+      agent = str(r.agent, 128),
+      id = str(r.sessionId, 512),
+      at = r.updatedAt
     if (
       !workspace ||
-      row.hostId !== 'local' ||
-      row.workspaceId !== workspace ||
+      r.hostId !== 'local' ||
+      r.workspaceId !== workspace ||
       !id ||
       !safeId(agent) ||
       typeof at !== 'number' ||
       !Number.isSafeInteger(at) ||
-      at < start ||
+      at <= 0 ||
       at > now + 5000
     )
       continue
-    const key = agent + '|' + id
-    if (seen.has(key)) continue
-    seen.add(key)
-    const marker = str(row.title).match(/^Governor • ([0-9a-f-]{36})(?:\s|$)/i)
+    const key = localKey(agent, id)
+    const current = records.get(key) || {
+      agent,
+      at,
+      running: false,
+      messages: null,
+      tokens: null,
+      labels: new Set<string>()
+    }
+    current.at = Math.max(current.at, at)
+    current.running ||= r.running === true
+    current.tokens = Math.max(current.tokens || 0, tokens(r.totalTokens) || 0) || null
+    const messages = tokens(r.messageCount)
+    if (messages != null) current.messages = Math.max(current.messages || 0, messages)
+    const marker = str(r.title).match(/^Governor • ([0-9a-f-]{36})(?:\s|$)/i)
+    if (marker) {
+      const k = localKey(agent, marker[1]),
+        job = attempts.get(k)
+      const set = markers.get(k) || new Set<string>()
+      set.add(key)
+      markers.set(k, set)
+      if (
+        job &&
+        (typeof r.createdAt === 'number'
+          ? r.createdAt >= job.at - 5000 && r.createdAt <= job.at + job.ms + 5000
+          : at >= job.at - 5000 && at <= job.at + job.ms + 5000)
+      )
+        current.labels.add(k)
+    }
+    records.set(key, current)
+  }
+  for (const [key, row] of records) {
+    const { agent, at } = row
+    if (at < start) continue
+    const lookup = row.labels.size === 1 ? [...row.labels][0] : ''
+    const match = markers.get(lookup)?.size === 1 ? attempts.get(lookup) : undefined
+    const assigned = match ? { model: match.model, effort: match.effort } : undefined
+    const detail = local?.entries.get(key)
+    const parts = detail?.parts || []
+    const last = parts.find((p) => p.model + '|' + p.effort === detail?.lastRoute)
+    const model = detail ? last?.model || '' : assigned?.model || ''
+    const effort = detail ? last?.effort || '' : assigned?.effort || ''
+    const rawTokens = row.tokens
     sessions.push({
       agent,
       at,
-      tokens: tokens(row.totalTokens) || null,
-      running: row.running === true,
-      messages: tokens(row.messageCount) ?? null,
-      governor: !!marker && attempts.has(agent + '|' + marker[1])
+      model,
+      effort,
+      parts,
+      changes: detail?.changes || 0,
+      source: detail?.source || (assigned ? 'assigned' : 'unknown'),
+      rawTokens,
+      ...(assigned ? { assigned } : {}),
+      ...(detail?.partial ? { partial: true } : {}),
+      tokens: detail?.tokens ?? rawTokens,
+      running: row.running,
+      messages: row.messages,
+      governor: !!match
     })
   }
   sessions.sort((a, b) => b.at - a.at)
@@ -202,9 +274,26 @@ export function workspaceView(
     })
     .sort((a, b) => b.sessions - a.sessions)
   const known = sessions.filter((r) => r.tokens != null)
+  const totals = new Map<string, { agent: string; model: string; effort: string; tokens: number }>()
+  for (const row of sessions)
+    for (const part of row.parts) {
+      if (!part.tokens || !part.model || row.partial) continue
+      const { agent } = row,
+        { model, effort } = part
+      const key = JSON.stringify([agent, model, effort])
+      const entry = totals.get(key) || { agent, model, effort, tokens: 0 }
+      entry.tokens += part.tokens
+      totals.set(key, entry)
+    }
+  const models = [...totals.values()].sort((a, b) => b.tokens - a.tokens)
   return {
+    models: models.slice(0, 40),
+    modelsTrimmed: models.length > 40,
     sessions,
     providers,
+    enabled: !!local,
+    limited: !!local?.limited,
+    identified: sessions.filter((r) => r.model || r.parts.some((p) => p.model)).length,
     truncated: object(raw).truncated === true,
     known: known.length,
     tokens: known.length ? known.reduce((n, r) => n + r.tokens!, 0) : null

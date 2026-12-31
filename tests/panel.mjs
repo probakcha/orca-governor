@@ -79,14 +79,30 @@ const request = async (name, data, options) => {
   JSON.parse(JSON.stringify(data))
   outbound.push(name)
   switch (name) {
+    case 'sessionDetails':
+      assert.equal(data.workspace, 'abc')
+      assert.equal(data.enabled, data.consent)
+      last.sessionDetails = data.enabled
+      return { ok: true, data: { enabled: data.enabled } }
     case 'insights': {
       last.insights = data
       if (data.scope === 'workspace') {
         if (last.holdSessions) await last.holdSessions
+        if (last.simulateHistoryFailure)
+          return { ok: true, data: { scope: 'workspace', enabled: true, historyError: true, offset: 0 } }
+        const parts = last.sessionDetails
+          ? [
+              { model: 'example-3', effort: 'low', tokens: 5124 },
+              { model: 'example-3', effort: 'high', tokens: 15000 }
+            ]
+          : []
         return {
           ok: true,
           data: {
             scope: 'workspace',
+            enabled: !!last.sessionDetails,
+            identified: last.sessionDetails ? 1 : 0,
+            models: parts,
             sessions: [
               {
                 agent: 'codex',
@@ -94,7 +110,17 @@ const request = async (name, data, options) => {
                 tokens: 20124,
                 messages: 2,
                 running: false,
-                governor: false
+                parts,
+                ...(last.sessionDetails
+                  ? {
+                      governor: true,
+                      source: 'provider',
+                      model: 'example-3',
+                      effort: 'high',
+                      changes: 1,
+                      assigned: { model: '<img src=x onerror=oops()>', effort: 'medium' }
+                    }
+                  : { governor: false, source: 'unknown' })
               }
             ],
             providers: [{ agent: 'codex', sessions: 1, known: 1, tokens: 20124 }],
@@ -335,8 +361,39 @@ assert.ok(!$('#insightBody img'))
 await click('[data-ig="tab"][data-value="models"]')
 assert.match($('.ig-metrics').textContent, /확인 1 \/ 2/)
 assert.match($('.ig-metrics').textContent, /3,320/)
-await field('scope', 'workspace')
+await click('[data-ig="scope"][data-value="workspace"]')
 assert.match($('#insightBody').textContent, /20,124/)
+assert.match($('.ig-session').textContent, /모델 미확인/)
+assert.equal($('.ig-permission').open, false)
+const beforeDetails = outbound.length
+await click('.ig-permission > summary')
+assert.match($('.ig-permission').textContent, /본문은 저장하거나 전송하지 않습니다/)
+assert.equal(outbound.length, beforeDetails)
+await click('[data-ig="session-details"][data-value="on"]')
+assert.equal(last.sessionDetails, true)
+assert.match($('.ig-permission > summary').textContent, /로컬 모델 정보 사용 중/)
+assert.match($('.ig-session > summary').textContent, /example-3.*high.*변경 1회.*기록 확인/)
+await click('.ig-session > summary')
+assert.match($('.ig-session').textContent, /Governor 배정.*<img.*medium/)
+assert.match($('.ig-session').textContent, /설정별 사용량.*low.*5,124.*high.*15,000/)
+assert.ok(!$('#insightBody img'))
+assert.match($('#insightBody').textContent, /모델별 토큰/)
+last.simulateHistoryFailure = true
+await click('[data-ig="refresh"]')
+assert.match($('#insightBody').textContent, /세션 기록을 제공하지/)
+assert.doesNotMatch($('#insightBody').textContent, /example-3/)
+delete last.simulateHistoryFailure
+await click('.ig-permission > summary')
+await click('[data-ig="session-details"][data-value="off"]')
+assert.equal(last.sessionDetails, false)
+assert.doesNotMatch($('#insightBody').textContent, /example-3|모델별 토큰|15,000|<img/)
+assert.deepEqual(outbound.slice(beforeDetails), [
+  'sessionDetails',
+  'insights',
+  'insights',
+  'sessionDetails',
+  'insights'
+])
 assert.doesNotMatch($('#insightBody').textContent, /3,320/)
 assert.ok(!$('.ig-tabs') && !$('.ig-vote') && !$('[data-ig="analyze"]'))
 await field('days', '7')
@@ -373,8 +430,8 @@ let resolveSessions
 last.holdSessions = new Promise((done) => {
   resolveSessions = done
 })
-await field('scope', 'workspace')
-await field('scope', 'governor')
+await click('[data-ig="scope"][data-value="workspace"]')
+await click('[data-ig="scope"][data-value="governor"]')
 resolveSessions()
 await wait()
 assert.doesNotMatch($('#insightBody').textContent, /20,124/)

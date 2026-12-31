@@ -2,8 +2,8 @@
   "manifestVersion": 2,
   "id": "governor",
   "name": "Governor",
-  "version": "3.0.0",
-  "description": "Plan and run a goal across your Orca accounts. Compare model usage, time and verified results, then use project history to improve automatic routing. English / 한국어.",
+  "version": "3.1.0",
+  "description": "Plan and run a goal across your Orca accounts. Track model versions, reasoning effort and usage across sessions. Improve routing with verified project results. English / 한국어.",
   "author": {
     "name": "probakcha",
     "url": "https://github.com/probakcha"
@@ -28,13 +28,13 @@
     },
     {
       "path": "assets/insights-en.png",
-      "alt": "Model comparison and a request with its plan and implementation, using sample data.",
-      "caption": "Compare model usage and trace a request through planning, implementation and verification."
+      "alt": "Sample model results beside a session with two reasoning levels.",
+      "caption": "See which models and reasoning levels were recorded, with usage for each setting."
     },
     {
       "path": "assets/insights-ko.png",
-      "alt": "예시 데이터로 본 모델별 토큰과 한 요청의 계획 및 구현 내역.",
-      "caption": "모델별 사용량과 검사 결과를 비교하고 요청별 실행 단계를 확인하세요."
+      "alt": "모델별 성과와 한 세션에서 사용한 두 가지 추론 수준의 예시 화면.",
+      "caption": "세션에 기록된 모델과 추론 수준, 설정별 토큰 사용량을 확인하세요."
     },
     {
       "path": "assets/accounts-en.png",

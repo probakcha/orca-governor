@@ -63,6 +63,10 @@ let changedTimer,
   refreshSerial = 0
 function errorText(code) {
   const map = {
+    SESSION_CONSENT: [
+      '현재 작업 공간에서 기록 조회를 허용해 주세요.',
+      'Allow local session details for this workspace.'
+    ],
     PRIVATE_LABEL: [
       '이름에는 경로, 계정, 키를 넣지 마세요.',
       'Keep paths, accounts and keys out of names.'
