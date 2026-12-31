@@ -21,6 +21,7 @@ import { draft, prepare } from './planning.ts'
 import { reviewFor, reviewTrace } from './review.ts'
 import { plannerRoute, planningPolicy, canPlan } from './router.ts'
 import { askOrca } from './orca-planner.ts'
+import { PlannerJobs } from './planner-jobs.ts'
 import { plannerFiles } from './planner-runtime.ts'
 import type { Plan } from './types.ts'
 
@@ -44,12 +45,10 @@ const editing = new Set<string>()
 const projectOf = (s: Source) => s.project || fingerprint(s)
 let timer: ReturnType<typeof setTimeout> | undefined
 let alive = false
-let stopPlanning: AbortController | undefined
+const plannerJobs = new PlannerJobs()
 
 export default function activate(orca: OrcaWorkerApi) {
   alive = true
-  const lifetime = new AbortController()
-  stopPlanning = lifetime
   const load = async (s: Source): Promise<Book> => {
     const data = await orca.storage.get(recordKey(s))
     return data && Array.isArray(object(data).history) && Array.isArray(object(data).stats)
@@ -266,11 +265,14 @@ export default function activate(orca: OrcaWorkerApi) {
       locked.delete(key)
     }
   }
-  function on(name: string, fn: (input: RecordValue, signal: AbortSignal) => Promise<unknown>) {
-    orca.panels.handle(name, async (x, { signal }) => {
+  function on(
+    name: string,
+    fn: (input: RecordValue, signal: AbortSignal, panel: string) => Promise<unknown>
+  ) {
+    orca.panels.handle(name, async (x, { signal, panel }) => {
       try {
         // Orca rejects nested undefined values (e.g. absent Ask health or quota).
-        return { ok: true, data: asJson(await fn(object(x), signal)) }
+        return { ok: true, data: asJson(await fn(object(x), signal, panel.id)) }
       } catch (e) {
         const code = e instanceof Error && /^[A-Z_]{2,56}$/.test(e.message) ? e.message : 'WORKER_ERROR'
         return { ok: false, code }
@@ -362,8 +364,15 @@ export default function activate(orca: OrcaWorkerApi) {
       editing.delete(key)
     }
   })
-  on('draft', async (x, requestSignal) => {
-    const signal = AbortSignal.any([requestSignal, lifetime.signal])
+  on('draft', async (x, requestSignal, panel) =>
+    plannerJobs.start({ panel, workspace: str(x.workspace) }, requestSignal, (signal) =>
+      buildDraft(x, signal, panel)
+    )
+  )
+  on('draftWait', async (x, requestSignal, panel) =>
+    plannerJobs.wait({ panel, workspace: str(x.workspace) }, str(x.ticket, 64), requestSignal)
+  )
+  async function buildDraft(x: RecordValue, signal: AbortSignal, panel: string) {
     const s = await focused(str(x.workspace))
     if (!str(x.workspace)) throw new Error('FOCUS_CHANGED')
     const mode = str(x.mode) as Mode
@@ -470,12 +479,16 @@ export default function activate(orca: OrcaWorkerApi) {
             await safe()
             if (!route.account) throw Error('ACCOUNT_UNAVAILABLE')
             const account = route.account
-            orca.panels.post('governor.planner', {
-              workspace: key,
-              name: route.name,
-              model: route.model,
-              effort: route.effort
-            })
+            orca.panels.post(
+              'governor.planner',
+              {
+                workspace: key,
+                name: route.name,
+                model: route.model,
+                effort: route.effort
+              },
+              { panel }
+            )
             attempted = true
             // Hold quota for other workspaces while Orca processes this request.
             // The login lease covers verification and spawning the bound process.
@@ -548,7 +561,7 @@ export default function activate(orca: OrcaWorkerApi) {
       await report(s, b)
       return { preview: p, providers: live }
     })
-  })
+  }
   on('start', async (x) => {
     if (!orca.grantedCapabilities.includes('agent:launch')) throw new Error('ACCESS')
     const s = await focused(str(x.workspace))
@@ -620,8 +633,7 @@ export default function activate(orca: OrcaWorkerApi) {
 }
 export function deactivate() {
   alive = false
-  stopPlanning?.abort()
-  stopPlanning = undefined
+  plannerJobs.close()
   if (timer) clearTimeout(timer)
   timer = undefined
   cancelled.clear()

@@ -308,12 +308,13 @@ export async function draft(i: BriefInput, signal?: AbortSignal, ask?: Advisor):
         )
       )
         throw e
+      const model = [advisor.name, advisor.model].filter(Boolean).join(' · ')
       issue =
         code === 'TIMEOUT'
           ? say(
               l,
-              '백그라운드 요청 시간이 초과되었습니다. 자동으로 다시 보내지 않습니다.',
-              'The background planner timed out. The request will not be resent automatically.'
+              `${model} 응답 시간이 초과되었습니다. 요청을 다시 보내지 않았습니다.`,
+              `${model} timed out. The request was not resent.`
             )
           : code === 'NO_RUNTIME'
             ? say(
@@ -340,8 +341,8 @@ export async function draft(i: BriefInput, signal?: AbortSignal, ask?: Advisor):
                   )
                 : say(
                     l,
-                    '백그라운드 도우미의 답변을 확인하지 못했습니다. 요청을 다시 보내지 않았습니다.',
-                    'The background reply could not be verified. The request was not resent.'
+                    `${model}에서 완성된 답변을 확인할 수 없습니다. 요청을 다시 보내지 않았습니다.`,
+                    `No verified final reply from ${model}. The request was not resent.`
                   )
     }
   } else if (p.planner !== 'local')

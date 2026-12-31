@@ -44,7 +44,7 @@ let groups = normalizeGroups(null),
   last = {}
 const store = new Map()
 const outbound = []
-const request = async (name, data) => {
+const request = async (name, data, options) => {
   JSON.parse(JSON.stringify(data))
   outbound.push(name)
   switch (name) {
@@ -68,6 +68,26 @@ const request = async (name, data) => {
       return { ok: true, data: providers }
     case 'book':
       return { ok: true, data: book }
+    case 'draftWait': {
+      assert.deepEqual(Object.keys(data).sort(), ['ticket', 'workspace'])
+      assert.equal(data.ticket, 'one-review')
+      assert.equal(data.workspace, 'abc')
+      assert.equal(options.signal, last.reviewSignal)
+      assert.match($('#busy').textContent, /Codex .* · \d+초/)
+      if (last.waits > 1) {
+        last.waits--
+        return { ok: true, data: { pending: 'one-review' } }
+      }
+      if (last.cancelWait) {
+        return new Promise((resolve) => {
+          options.signal.addEventListener('abort', () => resolve({ ok: false, code: 'ABORTED' }), {
+            once: true
+          })
+        })
+      }
+      last.waits = 0
+      return last.finalReply
+    }
     case 'draft': {
       const { lang, mode, goal } = data
       last.draft = data
@@ -89,6 +109,15 @@ const request = async (name, data) => {
           lang,
           mode,
           context: clarify ? { ...context, choices: ['store', 'orders'] } : context,
+          review: trace && {
+            ...trace,
+            files: trace.files.map((file) => ({
+              path: file.split(':')[0],
+              start: 1,
+              end: 1,
+              text: 'const example = 1'
+            }))
+          },
           providers,
           source,
           stats: [],
@@ -100,19 +129,27 @@ const request = async (name, data) => {
         },
         null,
         async () =>
-          mode === 'ask'
-            ? 'text <img src=x onerror="window.bug=1">'
-            : JSON.stringify({
-                brief: goal + ' (improved)',
-                steps: [{ title: 'Build', kind: 'build', work: 'Implement' }],
-                acceptance: ['Check']
-              })
+          last.fail
+            ? Promise.reject(new Error('TIMEOUT'))
+            : mode === 'ask'
+              ? 'text <img src=x onerror="window.bug=1">'
+              : JSON.stringify({
+                  brief: goal + ' (improved)',
+                  steps: [{ title: 'Build', kind: 'build', work: 'Implement' }],
+                  acceptance: ['Check']
+                })
       )
       if (['auto', 'plan'].includes(mode)) book.preview = p
-      return {
+      const reply = {
         ok: true,
         data: { preview: p, trace, refreshUsage: mode === 'ask' || mode === 'enhance' }
       }
+      if (last.waits) {
+        last.reviewSignal = options.signal
+        last.finalReply = reply
+        return { ok: true, data: { pending: 'one-review' } }
+      }
+      return reply
     }
     case 'start':
       assert.equal(data.key, book.preview.key)
@@ -183,7 +220,10 @@ await click('#undo')
 assert.equal($('#goal').value, '메모 추가')
 await click('[data-mode="ask"]')
 assert.match($('#hint').textContent, /Orca 자동 선택.*백그라운드.*읽기 전용/)
+last.waits = 7
+const requestsBefore = outbound.length
 await click('#submit')
+assert.deepEqual(outbound.slice(requestsBefore), ['draft', ...Array(7).fill('draftWait'), 'catalog'])
 assert.ok($('#transient').textContent.includes('<img') && !$('#transient img'))
 assert.match($('#transient').textContent, /참고한 파일 2개 · Codex/)
 assert.match($('#transient').textContent, /gpt-example/)
@@ -193,6 +233,27 @@ assert.match($('#transient').textContent, /src\/Orders.ts:12–25/)
 assert.match($('#transient').textContent, /실행하지 않음/)
 assert.equal($('#transient details').open, false)
 assert.equal(last.draft.policy.askCode, true)
+last.fail = true
+await click('#submit')
+assert.match($('#transient').textContent, /답변 미완료.*Codex.*gpt-example.*시간이 초과/)
+assert.match($('#transient details').textContent, /검토용으로 준비한 파일 2개/)
+assert.doesNotMatch($('#transient').textContent, /참고한 파일/)
+assert.doesNotMatch($('#transient p').textContent, /발견한 검사|2\.1\.0/)
+last.fail = false
+last.cancelWait = true
+last.waits = 1
+await click('#submit')
+assert.equal($('#cancel').hidden, false)
+$('#cancel').click()
+await wait()
+assert.ok(last.reviewSignal.aborted)
+assert.match($('#error').textContent, /요청을 취소/)
+assert.equal($('#transient').hidden, true)
+assert.ok($('#busy').hidden)
+last.waits = 0
+last.cancelWait = false
+await click('#submit')
+assert.match($('#transient').textContent, /참고한 파일 2개 · Codex/)
 await click('#options')
 await click('[data-setting="askCode"]')
 await click('[data-action="close"]')

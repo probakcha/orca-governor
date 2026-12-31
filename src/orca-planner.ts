@@ -95,8 +95,10 @@ export function backgroundRequest(route: Route, prompt: string) {
           '--disable-slash-commands',
           '--settings',
           JSON.stringify(settings),
+          // Let the worker enforce one deadline. agy can exit successfully
+          // with an empty or partial result when its print timer expires.
           '--print-timeout',
-          '75s',
+          '0s',
           '--input-format',
           'stream-json',
           '--output-format',
@@ -154,9 +156,28 @@ export function plannerAnswer(agent: string, r: ProcessResult) {
     } else if (agent === 'antigravity') {
       const results = events.filter((x) => x.event === 'result')
       const result = object(results[0]?.result)
+      const finish = String(result.finished_reason ?? '')
+        .toLowerCase()
+        .replace(/[^a-z]/g, '')
+      if (/timeout|timedout|timelimit|deadline/.test(finish)) throw Error('TIMEOUT')
+      if (
+        finish &&
+        ![
+          'done',
+          'endturn',
+          'turncomplete',
+          'completed',
+          'complete',
+          'stop',
+          'success',
+          'finishreasonstop'
+        ].includes(finish)
+      )
+        throw Error('UNCONFIRMED_ANSWER')
       if (
         results.length === 1 &&
         result.status === 'SUCCESS' &&
+        (result.num_turns == null || result.num_turns === 1) &&
         !result.error &&
         !events.some((x) =>
           ['error', 'tool_call', 'tool_use', 'tool_result', 'permission_request'].includes(
@@ -168,6 +189,12 @@ export function plannerAnswer(agent: string, r: ProcessResult) {
     }
   }
   throw Error('UNCONFIRMED_ANSWER')
+}
+
+// Give code excerpts and high-effort requests enough time to finish. Account
+// discovery and login checks have their own limits and never consume this time.
+export function responseLimit(route: Route, prompt: string) {
+  return /^(high|xhigh|max)$/.test(route.effort) || prompt.length >= 8000 ? 240000 : 120000
 }
 
 // No agent launch, chat, terminal, history lookup or session resume. Every
@@ -182,32 +209,41 @@ export async function askOrca(
   if (!port.file) throw Error('NO_RUNTIME')
   const request = backgroundRequest(route, prompt)
   const run = port.run ?? runFile
-  const deadline = Date.now() + 96000
-  const budget = (max: number) => {
+  const ensureActive = () => {
     if (signal?.aborted) throw Error('ABORTED')
-    const left = deadline - Date.now()
-    if (left <= 0) throw Error('TIMEOUT')
-    return Math.min(left, max)
   }
-  budget(1)
+  ensureActive()
   const temporary = await realpath(tmpdir())
   if (inFolder(s.path, temporary)) throw Error('NO_RUNTIME')
   const cwd = await mkdtemp(join(temporary, 'governor-plan-'))
   try {
     let pending: Promise<ProcessResult> | undefined
     await port.permit(async () => {
+      ensureActive()
       const login = await selectedLogin(s, route, await port.account())
+      ensureActive()
       await verifyLogin(route.agent, login, (args, input, env) =>
-        run(port.file, args, cwd, budget(10500), input, signal, env)
-      )
+        run(port.file, args, cwd, 10500, input, signal, env)
+      ).catch((e) => {
+        if (e instanceof Error && e.message === 'TIMEOUT') throw Error('ACCOUNT_UNAVAILABLE')
+        throw e
+      })
+      ensureActive()
       await port.beforeSend()
-      const ms = budget(80000)
-      if (ms < 8000) throw Error('TIMEOUT')
-      pending = run(port.file, request.args, cwd, ms, request.input, signal, login.env)
+      ensureActive()
+      pending = run(
+        port.file,
+        request.args,
+        cwd,
+        responseLimit(route, prompt),
+        request.input,
+        signal,
+        login.env
+      )
     })
     if (!pending) throw Error('ACCOUNT_UNAVAILABLE')
     const result = await pending
-    budget(1)
+    ensureActive()
     return plannerAnswer(route.agent, result)
   } finally {
     await rm(cwd, { recursive: true, force: true, maxRetries: 2 }).catch(() => {})

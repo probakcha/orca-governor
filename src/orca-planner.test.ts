@@ -7,7 +7,7 @@ import { join } from 'node:path'
 import { roster } from './accounts.ts'
 import { binary, runFile } from './local.ts'
 import { plannerEnv, selectedLogin, verifyLogin } from './planner-runtime.ts'
-import { askOrca, backgroundRequest, plannerAnswer } from './orca-planner.ts'
+import { askOrca, backgroundRequest, plannerAnswer, responseLimit } from './orca-planner.ts'
 import type { PlannerPort } from './orca-planner.ts'
 import { plannerRoute, providersFrom, canPlan } from './router.ts'
 import { preferences } from './types.ts'
@@ -82,7 +82,7 @@ const fakeLogin = {
 const agy = plannerRoute({ ...initial, providers: [catalog('antigravity')] })!
 
 function harness(output = agySuccess, probe = 'test@example.test', check = async () => {}) {
-  const calls: { args: string[]; input: unknown; cwd: string }[] = []
+  const calls: { args: string[]; input: unknown; cwd: string; ms?: number }[] = []
   let authorized = false
   const port: PlannerPort = {
     file: '/trusted/agy',
@@ -102,7 +102,7 @@ function harness(output = agySuccess, probe = 'test@example.test', check = async
       assert.equal(authorized, true)
       assert.equal(env?.AGY_UNIFIED_LOGIN, '1')
       assert.equal(env?.ORCA_AGENT_SESSION_ID, undefined)
-      calls.push({ args, input, cwd })
+      calls.push({ args, input, cwd, ms: _ms })
       return args[0] === 'login' ? success(probe) : output
     }
   }
@@ -127,6 +127,8 @@ test('planner verifies the login, then runs exactly once in an isolated director
     )
   )
   assert.ok(request.args.includes('--no-server'))
+  assert.equal(request.args[request.args.indexOf('--print-timeout') + 1], '0s')
+  assert.equal(request.ms, responseLimit(agy, message))
   assert.ok(request.args.includes('--sandbox'))
   assert.ok(request.args.includes('--disable-slash-commands'))
 })
@@ -237,6 +239,58 @@ test('cancelling a live request stops its child, discards partial output and cle
   assert.equal(seen, '준비')
   assert.equal(h.calls.length, 2)
   assert.ok(!existsSync(h.calls[1].cwd))
+})
+test('large reviews and high-effort answers can outlast the 120-second panel limit', () => {
+  for (const agent of ['codex', 'claude', 'antigravity']) {
+    const simple = { ...route, agent, effort: 'low' }
+    assert.equal(responseLimit(simple, 'hi'), 120000)
+    assert.equal(responseLimit(simple, 'x'.repeat(15183)), 240000)
+    assert.equal(responseLimit({ ...simple, effort: 'high' }, 'review'), 240000)
+    assert.equal(responseLimit({ ...simple, effort: 'xhigh' }, 'review'), 240000)
+  }
+})
+test('a zero-exit agy timeout cannot be accepted as a complete review, even with partial output', async () => {
+  for (const finished_reason of [
+    'TIMEOUT',
+    'PRINT_TIMEOUT',
+    'time_limit',
+    'TIMED_OUT',
+    'deadline_exceeded'
+  ]) {
+    const h = harness(
+      stream(
+        { event: 'step_update', step_update: { text_delta: 'partial' } },
+        {
+          event: 'result',
+          result: { status: 'SUCCESS', response: 'partial', num_turns: 1, finished_reason }
+        }
+      )
+    )
+    await assert.rejects(h.start(), /TIMEOUT/)
+    assert.equal(h.calls.length, 2)
+    assert.ok(!existsSync(h.calls[1].cwd))
+  }
+  for (const patch of [{ num_turns: 2 }, { finished_reason: 'CANCELED' }, { response: '' }]) {
+    assert.throws(
+      () =>
+        plannerAnswer(
+          'antigravity',
+          stream({ event: 'result', result: { status: 'SUCCESS', response: 'text', ...patch } })
+        ),
+      /UNCONFIRMED_ANSWER/
+    )
+  }
+})
+test('failure before identity verification never implies the model received the prompt', async () => {
+  const h = harness()
+  let probes = 0
+  h.port.run = async (_file, args) => {
+    probes++
+    assert.equal(args[0], 'login')
+    throw Error('TIMEOUT')
+  }
+  await assert.rejects(h.start(), /ACCOUNT_UNAVAILABLE/)
+  assert.equal(probes, 1)
 })
 test('only verified final output is accepted, never a partial answer or a tool operation', async () => {
   const done = { type: 'turn.completed' }

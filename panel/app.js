@@ -117,6 +117,10 @@ function errorText(code) {
       '작업을 마치는 중입니다. 잠시 후 다시 시도하세요.',
       'An operation is in progress. Try again shortly.'
     ],
+    PLANNER_EXPIRED: [
+      '백그라운드 작업과 연결이 끊겼습니다. 요청을 다시 보내지 않았습니다.',
+      'The background job is no longer available. Your request was not resent.'
+    ],
     ABORTED: ['요청을 취소했습니다.', 'Request cancelled.'],
     ACCESS: ['에이전트 실행 권한이 필요합니다.', 'Agent launch access is required.'],
     PLAN_BLOCKED: ['확인이 필요한 항목이 남아 있어요.', 'Resolve the remaining issues first.'],
@@ -1073,7 +1077,9 @@ function reviewDetails(p, trace) {
   const caption =
     checked && helpers
       ? t('참고한 파일 ' + checked + '개', checked + ' source files')
-      : t('확인 범위', 'Review scope')
+      : checked
+        ? t('검토용으로 준비한 파일 ' + checked + '개', checked + ' files prepared for review')
+        : t('확인 범위', 'Review scope')
   const metadata = [location, c.governorVersion && 'v' + c.governorVersion, ...c.stack]
     .filter(Boolean)
     .join(' · ')
@@ -1101,7 +1107,7 @@ function reviewDetails(p, trace) {
       esc(metadata) +
       '</p>' +
       (status ? '<p>' + esc(status) + '</p>' : '') +
-      (checked && helpers ? items(trace.files) : '<p>' + esc(note) + '</p>') +
+      (checked ? items(trace.files) : '<p>' + esc(note) + '</p>') +
       (tools.length
         ? '<p class="muted note">' +
           t('발견한 검사 · 실행하지 않음', 'Detected checks · not run') +
@@ -1239,17 +1245,25 @@ async function compose(type) {
       : t('요청을 분석하고 있어요', 'Analyzing the request'),
     true
   )
-  const {
-    preview: p,
-    trace,
-    providers,
-    refreshUsage
-  } = await request(
+  const signal = controller.signal
+  const started = Date.now()
+  let reply = await request(
     'draft',
     { mode: type, lang, goal, policy, groupRevision: snapshot.groups?.revision || '' },
-    controller.signal
+    signal
   )
-  if (id !== epoch || controller.signal.aborted) return
+  // A continuation carries no question or policy, so a slow response can never
+  // trigger another model call. Losing the worker ends this request.
+  while (reply?.pending) {
+    if (id !== epoch || signal.aborted) return
+    const seconds = Math.max(1, Math.round((Date.now() - started) / 1000))
+    const status = $('busy').querySelector('span')
+    status.textContent =
+      status.textContent.replace(/ · \d+(?:초|s)$/, '') + ' · ' + seconds + t('초', 's')
+    reply = await request('draftWait', { ticket: reply.pending }, signal)
+  }
+  if (id !== epoch || signal.aborted) return
+  const { preview: p, trace, providers, refreshUsage } = reply
   if (refreshUsage) void updatePlannerUsage().catch(() => {})
   if (providers) {
     snapshot.providers = providers
@@ -1258,10 +1272,10 @@ async function compose(type) {
   }
   if (type === 'ask') {
     showExtra(
-      t('답변', 'Answer'),
+      p.plan.note ? t('답변 미완료', 'No final answer') : t('답변', 'Answer'),
       p.context.choices?.length
         ? t('어느 프로젝트를 살펴볼까요?', 'Which project should I review?')
-        : p.plan.answer,
+        : p.plan.note || p.plan.answer,
       reviewDetails(p, trace)
     )
     return
