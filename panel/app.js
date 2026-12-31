@@ -44,7 +44,8 @@ const defaults = {
   blocked: [],
   knownOnly: false,
   verifyFirst: false,
-  autoCheck: false
+  autoCheck: false,
+  askCode: true
 }
 let policy = { ...defaults },
   snapshot = null,
@@ -220,7 +221,20 @@ function renderBase() {
   const assistant = plannerName()
   $('hint').textContent =
     mode === 'ask'
-      ? t('코드 변경 없이 계획 도우미에 질문합니다.', 'Ask the planner without editing project code.')
+      ? assistant === t('로컬 규칙', 'Local rules')
+        ? t(
+            '사용 가능한 AI 도우미가 없어서 로컬 정보만 확인합니다.',
+            'No available AI planner. Only local details can be shown.'
+          )
+        : policy.askCode
+          ? t(
+              '관련 코드와 문서 일부를 ' + assistant + '에 보내 읽기 전용으로 검토합니다.',
+              'Read-only review. Relevant excerpts go to ' + assistant + '.'
+            )
+          : t(
+              '파일 내용은 제외하고 ' + assistant + '에 질문합니다.',
+              'Ask ' + assistant + ' without sharing file contents.'
+            )
       : mode === 'plan'
         ? t(
             '검토 후 실행합니다. 계획 단계에서는 코드를 바꾸지 않아요.',
@@ -232,10 +246,10 @@ function renderBase() {
           )
   const w = snapshot?.workspace
   $('workspace').innerHTML =
-    `<svg class="glyph" viewBox="0 0 24 24"><path d="M3 6a2 2 0 0 1 2-2h5l2.5 3H19a2 2 0 0 1 2 2v9a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2Z"/></svg><span class="clip">${esc(w ? w.label + (w.branch ? '  /  ' + w.branch : '') : t('작업 공간', 'Workspace'))}</span>`
+    `<svg class="glyph" viewBox="0 0 24 24"><path d="M3 6a2 2 0 0 1 2-2h5l2.5 3H19a2 2 0 0 1 2 2v9a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2Z"/></svg><span class="clip">${esc(w ? w.label + (snapshot.context.root ? '  /  ' + snapshot.context.root : '') + (w.branch ? '  /  ' + w.branch : '') : t('작업 공간', 'Workspace'))}</span>`
   $('privacy').innerHTML = fold(
     t('계획 도우미 및 데이터 범위', 'Planner & data use'),
-    `<p class="note">${esc(t('계획 도우미', 'Planner'))} · ${esc(assistant)}</p><p>${esc(t('향상·질문·계획·자동 요청 시 계획용 CLI에 목표, 기술 스택, 관련 파일 이름을 보낼 수 있습니다. 로컬 규칙 모드는 모델을 호출하지 않고 초안을 만듭니다. 실행 시 선택된 Orca 에이전트가 프로젝트에 접근하며 사용량이 차감될 수 있습니다.', 'Enhance, Ask, Plan and Auto may send the goal, stack and file names to a planner CLI. Local rules draft offline. Running uses your chosen Orca agent with project access and may use your quota.'))}</p><p class="note">${esc(t('계획과 검증 결과는 이 기기의 플러그인 저장소에 남습니다. 설정에서 삭제할 수 있어요.', 'Plans and results stay in local plugin storage. Clear them in Settings.'))}</p>`
+    `<p class="note">${esc(t('계획 도우미', 'Planner'))} · ${esc(assistant)}</p><p>${esc(t('AI 도우미에 목표와 프로젝트 정보, 파일 이름을 보낼 수 있습니다. 질문할 때는 관련 코드와 문서 일부도 보낼 수 있어요. 설정에서 파일 내용을 제외할 수 있습니다. 도우미는 별도로 로그인된 계정을 쓸 수 있고, 해당 서비스의 기록 정책이 적용됩니다. 실행 시 Orca 에이전트가 프로젝트에 접근하며 사용량이 차감될 수 있습니다.', 'The planner can receive your goal, project details and file names. Ask can also send relevant excerpts. Turn this off in Settings. The planner may use a separate login and its own history policy. Running uses your chosen Orca agent with project access and may use quota.'))}</p><p class="note">${esc(t('계획과 검증 결과는 이 기기의 플러그인 저장소에 남습니다. 설정에서 삭제할 수 있어요.', 'Plans and results stay in local plugin storage. Clear them in Settings.'))}</p>`
   )
   renderInventory()
   renderWork()
@@ -285,7 +299,7 @@ function renderSettings() {
       : sel(
           'check',
           t('로컬 검증', 'Local verification'),
-          snapshot.context.checks.map((k) => [
+          ['diff', ...snapshot.context.checks.filter((k) => k !== 'diff')].map((k) => [
             k,
             k === 'diff'
               ? snapshot.context.git
@@ -356,6 +370,13 @@ function renderSettings() {
     '</span>' +
     button('groups', t('계정 관리', 'Manage accounts')) +
     '</div>' +
+    (pool()
+      ? ''
+      : '<label class="line space"><input type="checkbox" data-setting="askCode" ' +
+        (policy.askCode ? 'checked' : '') +
+        '>' +
+        t('질문할 때 관련 코드와 문서 일부 포함', 'Include relevant code and documents in Ask') +
+        '</label>') +
     testOptions +
     fold(
       t('모델·한도·검증 설정', 'Models, limits & verification'),
@@ -583,11 +604,19 @@ function renderInventory() {
       inside,
     open
   )
-  if (c.stack.length || c.dirty.length || c.hints.length)
+  if (c.stack.length || c.dirty.length || c.hints.length || c.checks.length || c.choices?.length)
     el.innerHTML += fold(
       t('프로젝트 정보', 'Project context'),
       '<div class="tags">' +
-        [...c.stack, ...c.hints].map(tag).join('') +
+        [
+          ...c.stack,
+          ...c.hints,
+          ...(c.choices || []),
+          ...c.checks.map((k) => commands[k]),
+          ...(c.tools || [])
+        ]
+          .map(tag)
+          .join('') +
         '</div><p class="muted note">' +
         t('기존 변경 파일', 'Existing changes') +
         ' · ' +
@@ -895,6 +924,7 @@ function renderPreview(p) {
   const locked = p.blocks.length > 0 || p.plan.question
   const q = p.plan.question
   return `<div class="box"><div class="line wrap spread"><h2>${q ? t('결정이 필요해요', 'One decision') : t('실행 계획', 'Execution plan')}</h2>${tag(p.plan.source === 'local' ? t('로컬 규칙', 'Local rules') : names[p.plan.source] || p.plan.source)}</div>
+ ${p.context.root ? '<p class="muted note">' + esc(t('대상 폴더 · ', 'Target folder · ') + p.context.root) + '</p>' : ''}
  <p class="pre">${esc(p.plan.brief)}</p>
  ${q ? `<div class="notice">${esc(q)}</div><textarea id="answer" rows="2" placeholder="${t('원하는 결과를 적어주세요.', 'Specify the outcome.')}"></textarea>` : ''}
  ${p.reviews.map((x) => msg(x)).join('')}${p.blocks.map((x) => msg(x, true)).join('')}
@@ -1000,10 +1030,68 @@ function renderWork() {
     (metrics ? fold(t('라우팅별 검사 통과', 'Checks by route'), metrics) : '')
   updateControls()
 }
-function showExtra(type, text) {
+function reviewDetails(p, trace) {
+  if (p.context.choices?.length)
+    return (
+      '<div class="line wrap">' +
+      p.context.choices
+        .map((path) => '<button data-project="' + esc(path) + '">' + esc(path) + '</button>')
+        .join('') +
+      '</div>'
+    )
+  if (!trace) return ''
+  const c = p.context
+  const location =
+    trace.origin === 'plugin'
+      ? t('Governor 설치본', 'Governor package')
+      : trace.origin === 'unavailable'
+        ? t('Governor 실행 정보', 'Governor status')
+        : c.root || snapshot.workspace.label
+  const helpers = names[p.plan.source]
+  const checked = trace.files.length
+  const caption =
+    checked && helpers
+      ? t('참고한 파일 ' + checked + '개', checked + ' source files')
+      : t('확인 범위', 'Review scope')
+  const metadata = [location, c.governorVersion && 'v' + c.governorVersion, ...c.stack]
+    .filter(Boolean)
+    .join(' · ')
+  const h = trace.health
+  const status =
+    h &&
+    [
+      'Governor ' + h.version,
+      h.status === 'running' ? t('실행 중', 'Running') : h.status,
+      h.restarts && t('재시작 ' + h.restarts + '회', h.restarts + ' restarts'),
+      h.consent && t('권한 확인 필요', 'Permission required')
+    ]
+      .filter(Boolean)
+      .join(' · ')
+  const tools = [
+    ...c.checks.map((k) => (k === 'diff' ? 'git diff --check' : commands[k])),
+    ...(c.tools || [])
+  ]
+  const note =
+    helpers && !checked ? t('파일 본문이 포함되지 않았습니다.', 'No file contents included.') : ''
+  return fold(
+    caption + (helpers ? ' · ' + helpers : ''),
+    '<p class="muted note">' +
+      esc(metadata) +
+      '</p>' +
+      (status ? '<p>' + esc(status) + '</p>' : '') +
+      (checked && helpers ? items(trace.files) : '<p>' + esc(note) + '</p>') +
+      (tools.length
+        ? '<p class="muted note">' +
+          t('발견한 검사 · 실행하지 않음', 'Detected checks · not run') +
+          '</p>' +
+          items(tools)
+        : '')
+  )
+}
+function showExtra(type, text, details = '') {
   $('transient').hidden = !text
   $('transient').innerHTML = text
-    ? `<div class="box"><div class="line spread"><h2>${esc(type)}</h2>${button('dismiss', '×', 'bare')}</div><p class="pre">${esc(text)}</p></div>`
+    ? `<div class="box"><div class="line spread"><h2>${esc(type)}</h2>${button('dismiss', '×', 'bare')}</div><p class="pre">${esc(text)}</p>${details}</div>`
     : ''
 }
 function setBusy(text = '', cancel = false) {
@@ -1113,15 +1201,26 @@ async function compose(type) {
   const id = epoch
   showExtra()
   controller = new AbortController()
-  setBusy(t('요청을 분석하고 있어요', 'Analyzing the request'), true)
-  const { preview: p } = await request(
+  setBusy(
+    type === 'ask'
+      ? t('프로젝트와 관련 자료를 확인하고 있어요', 'Checking the project and relevant evidence')
+      : t('요청을 분석하고 있어요', 'Analyzing the request'),
+    true
+  )
+  const { preview: p, trace } = await request(
     'draft',
     { mode: type, lang, goal, policy, groupRevision: snapshot.groups?.revision || '' },
     controller.signal
   )
   if (id !== epoch || controller.signal.aborted) return
   if (type === 'ask') {
-    showExtra(t('답변', 'Answer'), p.plan.answer)
+    showExtra(
+      t('답변', 'Answer'),
+      p.context.choices?.length
+        ? t('어느 프로젝트를 살펴볼까요?', 'Which project should I review?')
+        : p.plan.answer,
+      reviewDetails(p, trace)
+    )
     return
   }
   if (type === 'enhance') {
@@ -1256,9 +1355,12 @@ async function action(a) {
         $('answer').focus()
         return
       }
-      const next = answer
-        ? `${p.goal}\n${p.question || t('추가 요구사항', 'Revision')}\n${answer}`
-        : effectiveGoal() || p.goal
+      const next =
+        answer && book.preview.context.choices?.length
+          ? p.goal + '\n' + t('대상 폴더 · ', 'Target folder · ') + answer
+          : answer
+            ? `${p.goal}\n${p.question || t('추가 요구사항', 'Revision')}\n${answer}`
+            : effectiveGoal() || p.goal
       if (next.length > 6000) throw new Error('TOO_LARGE')
       undo = ''
       transient = null
@@ -1298,11 +1400,23 @@ async function action(a) {
 document.addEventListener('click', (event) => {
   const btn = event.target.closest('button')
   if (!btn || btn.disabled) return
+  if (btn.dataset.project && !busy && mode === 'ask') {
+    void handle(async () => {
+      const goal = effectiveGoal() + '\n' + t('대상 폴더 · ', 'Target folder · ') + btn.dataset.project
+      if (goal.length > 6000) throw Error('TOO_LARGE')
+      undo = ''
+      transient = null
+      $('goal').value = goal
+      await compose('ask')
+    })
+    return
+  }
   const a = btn.dataset.action
   if (a === 'stop' && busy) void action(a).catch(error)
   else if (a) void handle(() => action(a))
   else if (btn.dataset.mode) {
     mode = btn.dataset.mode
+    if (mode !== 'ask' && $('transient').querySelector('[data-project]')) showExtra()
     renderBase()
   }
 })

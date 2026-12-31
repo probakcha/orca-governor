@@ -1,11 +1,12 @@
 import { spawn } from 'node:child_process'
 import { createHash } from 'node:crypto'
 import { constants, accessSync, existsSync, realpathSync, statSync } from 'node:fs'
-import { lstat, open, readdir, realpath } from 'node:fs/promises'
+import { lstat, realpath } from 'node:fs/promises'
 import { homedir, tmpdir } from 'node:os'
 import { basename, delimiter, dirname, isAbsolute, join, relative, resolve, sep } from 'node:path'
 import { checkNames, object, list, str, safeFile } from './types.ts'
 import type { Source, Context, Check, Evidence, RecordValue, Lang, Route } from './types.ts'
+import { allowedPaths, directory, findProject, inventory, rankedFiles, scoped } from './project.ts'
 import { providersFrom } from './router.ts'
 
 const win = process.platform === 'win32'
@@ -168,9 +169,9 @@ export function cliPlanners(s: Source) {
     binary(id === 'antigravity' ? 'agy' : id, s.path)
   )
 }
-async function git(cwd: string, args: string[]) {
+async function git(cwd: string, args: string[], avoid = cwd) {
   const r = await runFile(
-    binary('git', cwd),
+    binary('git', avoid),
     ['-c', 'core.fsmonitor=false', '-c', 'core.hooksPath=', '--no-pager', ...args],
     cwd,
     5500
@@ -188,14 +189,12 @@ export function dirtyPaths(s: string) {
     )
   ].slice(0, 250)
 }
-async function dirty(path: string) {
-  const status = await git(path, [
-    'status',
-    '--porcelain=v1',
-    '--no-renames',
-    '-z',
-    '--untracked-files=all'
-  ])
+async function dirty(path: string, avoid: string) {
+  const status = await git(
+    path,
+    ['status', '--porcelain=v1', '--no-renames', '-z', '--untracked-files=all'],
+    avoid
+  )
   const paths = dirtyPaths(status)
   // A private or unrepresentable path must trigger review without disclosing its name.
   return {
@@ -204,37 +203,100 @@ async function dirty(path: string) {
     statusHash: createHash('sha256').update(status).digest('hex')
   }
 }
-async function manifest(path: string) {
-  try {
-    const stat = await lstat(path)
-    if (!stat.isFile() || stat.size > 300000) return {}
-    const handle = await open(path, 'r')
-    try {
-      return object(JSON.parse(await handle.readFile('utf8')))
-    } finally {
-      await handle.close()
-    }
-  } catch {
-    return {}
+function command(check: Check, avoid: string) {
+  const commands: Partial<Record<Check, string[]>> = {
+    node: ['node', '--test'],
+    go: ['go', 'test', './...'],
+    npm: ['npm', 'test'],
+    pytest: [win ? 'python' : 'python3', '-m', 'pytest', '-q'],
+    cargo: ['cargo', 'test'],
+    orca: ['orca', 'plugin', 'test', '.', '--json']
   }
+  const [app, ...args] = commands[check] || ['git']
+  let file = binary(app, avoid)
+  if (check === 'npm' && win) {
+    file = binary('node', avoid)
+    const npm = join(dirname(file), 'node_modules', 'npm', 'bin', 'npm-cli.js')
+    if (!file || !existsSync(npm)) file = ''
+    else args.unshift(npm)
+  }
+  return { file, args }
 }
+
+function discoverChecks(
+  base: string,
+  path: string,
+  project: Awaited<ReturnType<typeof inventory>>,
+  ctx: Context
+) {
+  const { names, paths, scripts, stack } = project
+  const runnable = (check: Check) => !!command(check, base).file
+  const script = (key: string) => {
+    const s = scripts[key]
+    return (
+      typeof s === 'string' &&
+      !!s.trim() &&
+      !/no test specified|^echo\s+["']?(?:todo|not implemented)|^exit\s+[01]\s*$/i.test(s)
+    )
+  }
+  const tools: string[] = []
+  if (ctx.git) ctx.checks.push('diff')
+  if (stack.includes('Orca') && runnable('orca')) {
+    tools.push('orca plugin validate .', 'orca plugin check .')
+    if (paths.some((p) => /\.test\.(?:[jt]sx?|m[jt]s)$/i.test(p))) ctx.checks.push('orca')
+  }
+  if (names.has('package.json') && runnable('npm')) {
+    if (script('test')) ctx.checks.push('npm')
+    for (const name of ['build', 'typecheck', 'type-check', 'lint', 'check'])
+      if (script(name)) tools.push('npm run ' + name)
+  }
+  if (names.has('tsconfig.json') && !script('typecheck') && !script('type-check')) {
+    if (existsSync(join(path, 'node_modules', '.bin', win ? 'tsc.cmd' : 'tsc')))
+      tools.push('node_modules/.bin/tsc -p . --noEmit')
+    else if (binary('tsc', base)) tools.push('tsc -p . --noEmit')
+  }
+  if (stack.includes('Maven') && binary('mvn', base)) tools.push('mvn test', 'mvn compile')
+  if (stack.includes('Gradle') && binary('gradle', base)) tools.push('gradle test', 'gradle build')
+  if (stack.includes('Swift') && binary('swift', base)) tools.push('swift test', 'swift build')
+  if (stack.includes('Flutter') && binary('flutter', base)) tools.push('flutter test', 'flutter analyze')
+  if (stack.includes('Rust') && runnable('cargo')) {
+    ctx.checks.push('cargo')
+    tools.push('cargo check')
+  }
+  if (stack.includes('Go') && runnable('go')) {
+    if (paths.some((p) => p.endsWith('_test.go'))) ctx.checks.push('go')
+    tools.push('go build ./...')
+  }
+  if (
+    paths.some((p) => /(?:^|\/)(?:test_.*|.*_test)\.py$/.test(p)) &&
+    runnable('pytest') &&
+    binary('pytest', base)
+  )
+    ctx.checks.push('pytest')
+  if (
+    paths.some((p) => /(?:^|\/)(?:test(?:\/.*|[-.].*)?|[^/]+[.-]test)\.[cm]?js$/i.test(p)) &&
+    !['Orca', 'vitest', 'jest'].some((framework) => stack.includes(framework)) &&
+    runnable('node')
+  )
+    ctx.checks.push('node')
+  if (tools.length) ctx.tools = tools
+}
+
 export async function contextFor(
   s: Source,
   others: Source[],
   concurrent: number,
-  goal = ''
+  goal = '',
+  readOnly = false
 ): Promise<Context> {
-  const path = s.path
-  const files = await readdir(path, { withFileTypes: true })
-  const names = new Set(files.filter((f) => f.isFile()).map((f) => f.name))
-  const otherPaths = others.filter(
-    (x) => s.project && s.project === x.project && x.id !== s.id && x.path !== s.path
-  )
+  const { root, choices, governor } = await findProject(s.path, goal)
   const ctx: Context = {
+    ...(root ? { root } : {}),
+    ...(governor ? { governorVersion: governor } : {}),
     stack: [],
     hints: [],
     paths: [],
-    checks: ['diff'],
+    checks: [],
     git: false,
     revision: '',
     dirty: [],
@@ -242,75 +304,66 @@ export async function contextFor(
     concurrent,
     incomplete: false
   }
-  for (const [fn, stack] of Object.entries({
-    'Cargo.toml': 'Rust',
-    'package.json': 'Node.js',
-    'go.mod': 'Go',
-    'pyproject.toml': 'Python',
-    'requirements.txt': 'Python',
-    'build.gradle': 'Gradle',
-    'pom.xml': 'Maven',
-    'tsconfig.json': 'TypeScript',
-    'pubspec.yaml': 'Flutter',
-    'Package.swift': 'Swift',
-    Gemfile: 'Ruby',
-    'orca-plugin.json': 'Orca',
-    'CMakeLists.txt': 'CMake'
-  })) {
-    if (names.has(fn) && !ctx.stack.includes(stack)) ctx.stack.push(stack)
-  }
-  if (names.has('package.json')) {
-    const pkg = await manifest(join(path, 'package.json'))
-    const deps = Object.keys({ ...object(pkg.dependencies), ...object(pkg.devDependencies) })
-    ctx.stack.push(
-      ...deps
-        .filter((d) =>
-          /^(react|next|svelte|vue|express|vite|prisma|jest|playwright|vitest|astro|nuxt|hono|tailwindcss|electron|@angular\/core)$/.test(
-            d
-          )
-        )
-        .slice(0, 8)
-    )
-    if (typeof object(pkg.scripts).test === 'string') ctx.checks.push('npm')
-  }
-  if (ctx.stack.includes('Node.js') || ctx.stack.includes('TypeScript')) ctx.checks.push('node')
-  if (ctx.stack.includes('Rust')) ctx.checks.push('cargo')
-  if (ctx.stack.includes('Go')) ctx.checks.push('go')
-  if (ctx.stack.includes('Python')) ctx.checks.push('pytest')
-  if (ctx.stack.includes('Orca')) ctx.checks.push('orca')
-  ctx.hints = ['AGENTS.md', 'CLAUDE.md', 'CONTRIBUTING.md', 'README.md', 'GEMINI.md'].filter((n) =>
-    names.has(n)
-  )
-  const gitRoot = await git(path, ['rev-parse', '--show-toplevel'])
+  if (choices) return { ...ctx, choices }
+  const path = await directory(s.path, root)
+  const gitRoot = await git(path, ['rev-parse', '--show-toplevel'], s.path)
     .then((t) => t.trim())
     .catch(() => '')
-  ctx.git = !!gitRoot
-  if (!ctx.git && files.some((f) => f.name === '.git')) ctx.incomplete = true
-  const candidates = files.filter((f) => f.isFile()).map((f) => f.name)
-  if (ctx.git) {
-    ctx.revision = await git(path, ['rev-parse', '--verify', 'HEAD'])
+  ctx.git = !!gitRoot && !relative(path, gitRoot)
+  const dotGit = await lstat(join(path, '.git')).catch(() => null)
+  if (!ctx.git && dotGit) ctx.incomplete = true
+  let tracked: string[] | undefined
+  if (gitRoot) {
+    tracked = await git(path, ['ls-files', '-z', '--', '.'], s.path)
+      .then((text) => text.split('\0').filter(Boolean))
+      .catch(() => {
+        ctx.incomplete = true
+        return []
+      })
+  } else if (dotGit) tracked = []
+  const project = await inventory(path, tracked)
+  ctx.stack = project.stack
+  const hints = project.hints.map((p) => scoped(root, p))
+  const paths = goal
+    ? rankedFiles(project.paths, goal, !!governor)
+        .slice(0, 48)
+        .map((p) => scoped(root, p))
+    : []
+  const allowed = new Set(await allowedPaths(s.path, [...new Set([...hints, ...paths])]))
+  ctx.hints = hints.filter((p) => allowed.has(p))
+  ctx.paths = paths.filter((p) => allowed.has(p)).slice(0, readOnly ? 32 : 16)
+  discoverChecks(s.path, path, project, ctx)
+  if (ctx.git && !readOnly) {
+    const otherPaths = others.filter(
+      (x) => s.project && s.project === x.project && x.id !== s.id && x.path !== s.path
+    )
+    ctx.revision = await git(path, ['rev-parse', '--verify', 'HEAD'], s.path)
       .then((t) => t.trim())
       .catch(() => '')
     try {
-      const current = await dirty(path)
-      ctx.dirty = current.paths
+      const current = await dirty(path, s.path)
+      ctx.dirty = current.paths.map((p) => scoped(root, p))
       const stamps = await Promise.all(
         current.paths.map(async (name) => {
           const v = await lstat(join(path, name)).catch(() => null)
           return [name, v?.size, v?.mtimeMs, v?.ctimeMs]
         })
       )
+      const branch = root
+        ? await git(path, ['symbolic-ref', '--short', '-q', 'HEAD'], s.path).catch(() => '')
+        : ''
       ctx.dirtyStamp = createHash('sha256')
         .update(current.statusHash)
+        .update(branch)
         .update(JSON.stringify(stamps))
         .digest('hex')
-      ctx.incomplete = current.large || otherPaths.length > 8
+      ctx.incomplete ||= current.large || otherPaths.length > 8
       const peer = await Promise.all(
-        otherPaths.slice(0, 8).map(async (a) => {
+        otherPaths.slice(0, 9).map(async (a) => {
           try {
-            const info = await dirty(a.path)
+            const info = await dirty(await directory(a.path, root), a.path)
             if (info.large) ctx.incomplete = true
-            return info.paths
+            return info.paths.map((p) => scoped(root, p))
           } catch {
             ctx.incomplete = true
             return []
@@ -321,55 +374,7 @@ export async function contextFor(
     } catch {
       ctx.incomplete = true
     }
-    if (goal) {
-      const tracked = await git(path, ['ls-files', '-z']).catch(() => '')
-      candidates.push(...tracked.split('\0').slice(0, 8000))
-    }
-  } else if (goal) {
-    for (const folder of files.filter(
-      (d) => d.isDirectory() && /^(src|app|lib|test|tests|docs|ui|components|server|web)$/.test(d.name)
-    )) {
-      const nodes = await readdir(join(path, folder.name), { withFileTypes: true }).catch(() => [])
-      candidates.push(
-        ...nodes
-          .filter((f) => f.isFile())
-          .slice(0, 80)
-          .map((f) => folder.name + '/' + f.name)
-      )
-    }
   }
-  const words = [...new Set((goal.toLowerCase().match(/[\p{L}\p{N}]{3,}/gu) || []).slice(0, 50))]
-  const tags: Record<string, string> = {
-    결제: 'pay',
-    다운로드: 'export',
-    회원: 'user',
-    로그인: 'auth',
-    주문: 'order',
-    검색: 'search',
-    버튼: 'button',
-    테스트: 'test',
-    프롬프트: 'prompt',
-    모델: 'model',
-    관리자: 'admin',
-    권한: 'auth',
-    문서: 'readme',
-    라우팅: 'rout'
-  }
-  for (const k of Object.keys(tags)) if (goal.includes(k)) words.push(tags[k])
-  const score = (p: string) =>
-    words.reduce((v, k) => v + Number(p.toLowerCase().includes(k)) * 5, 0) +
-    Number(/^(src|app|test|lib)\//.test(p))
-  ctx.paths = [...new Set(candidates)]
-    .filter(
-      (p) =>
-        safeFile(p) &&
-        /\.(tsx?|jsx?|mjs|rs|py|go|swift|c|cpp|kt|rb|css|md|java|html|vue|svelte)$/i.test(p) &&
-        !p.includes('node_modules/')
-    )
-    .map((p) => ({ p, n: score(p) }))
-    .sort((a, b) => b.n - a.n || a.p.length - b.p.length)
-    .slice(0, 12)
-    .map((x) => x.p)
   return ctx
 }
 export function canReadLocal(w: RecordValue): boolean {
@@ -428,14 +433,16 @@ export function receipt(reply: unknown) {
   return { session, handle, kind: str(o.kind, 30), prompt: str(object(launch.prompt).outcome, 60) }
 }
 export async function verify(s: Source, ctx: Context, check: Check, lang: Lang): Promise<Evidence[]> {
+  if (ctx.choices?.length) throw Error('CHANGED')
+  const cwd = await directory(s.path, ctx.root)
   const jobs: Promise<Evidence[]>[] = []
   if (ctx.git)
     jobs.push(
       (async () => {
         const flags = ['--check', '--no-ext-diff', '--no-textconv']
         try {
-          await git(s.path, ['diff', ...flags])
-          await git(s.path, ['diff', '--cached', ...flags])
+          await git(cwd, ['diff', ...flags, '--', '.'], s.path)
+          await git(cwd, ['diff', '--cached', ...flags, '--', '.'], s.path)
           return [
             {
               name: checkNames.diff,
@@ -459,27 +466,12 @@ export async function verify(s: Source, ctx: Context, check: Check, lang: Lang):
       (async () => {
         if (!ctx.checks.includes(check))
           return [{ name: checkNames[check], ok: false, info: 'NO_LONGER_AVAILABLE' }]
-        const commands: Record<string, string[]> = {
-          node: ['node', '--test'],
-          go: ['go', 'test', './...'],
-          npm: ['npm', 'test'],
-          pytest: [win ? 'python' : 'python3', '-m', 'pytest', '-q'],
-          cargo: ['cargo', 'test'],
-          orca: ['orca', 'plugin', 'test', '.', '--json']
-        }
-        const [app, ...args] = commands[check]
-        let file = binary(app, s.path)
-        if (check === 'npm' && win) {
-          file = binary('node', s.path)
-          const npm = join(dirname(file), 'node_modules', 'npm', 'bin', 'npm-cli.js')
-          if (!existsSync(npm)) file = ''
-          else args.unshift(npm)
-        }
+        const { file, args } = command(check, s.path)
         try {
-          const r = await runFile(file, args, s.path, 120000)
+          const r = await runFile(file, args, cwd, 120000)
           if (
             r.code === 0 &&
-            /^(node|npm|go|cargo)$/.test(check) &&
+            /^(node|npm|go|cargo|orca)$/.test(check) &&
             (/no tests (found|to run)|no test files|(?:ℹ|#) tests 0\b|0 passing\b/i.test(
               r.stdout + r.stderr
             ) ||

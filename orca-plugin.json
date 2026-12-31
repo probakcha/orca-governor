@@ -2,8 +2,8 @@
   "manifestVersion": 2,
   "id": "governor",
   "name": "Governor",
-  "version": "2.0.0",
-  "description": "Describe what to build. Governor plans, chooses agents, models and reasoning levels, predicts quota needs, and hands work off across approved Orca accounts. English / 한국어.",
+  "version": "2.1.0",
+  "description": "Ask about your code or describe what to build. Governor finds the project, reviews relevant files, plans the work and routes tasks across agents, models and approved accounts. English / 한국어.",
   "author": {
     "name": "probakcha",
     "url": "https://github.com/probakcha"

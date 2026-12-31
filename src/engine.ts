@@ -8,7 +8,7 @@ import { canRun, observe, rememberCost } from './allocation.ts'
 import type { Checkpoint } from './types.ts'
 
 export type Port = {
-  context: (s: Source, goal: string) => Promise<Context>
+  context: (s: Source, goal: string, readOnly?: boolean) => Promise<Context>
   providers: (s: Source) => Promise<Provider[]>
   call: (s: Source, args: string[]) => Promise<unknown>
   verify: (s: Source, c: Context, p: Preview) => Promise<Evidence[]>
@@ -83,6 +83,8 @@ export function conflict(c: Context, p: Preview) {
 }
 export function matchSnapshot(c: Context, p: Preview) {
   return (
+    !c.choices?.length &&
+    c.root === p.context.root &&
     c.revision === p.context.revision &&
     c.git === p.context.git &&
     c.dirtyStamp === p.context.dirtyStamp &&
@@ -95,6 +97,7 @@ function available(r: Route, catalog: Provider[], p: Preview) {
 }
 export function snapshot(c: Context, s: Source, next: number, retry = false): Checkpoint {
   return {
+    ...(c.root ? { root: c.root } : {}),
     branch: s.branch,
     revision: c.revision,
     stamp: c.dirtyStamp || '',
@@ -106,6 +109,8 @@ export function snapshot(c: Context, s: Source, next: number, retry = false): Ch
 }
 export function unchanged(c: Context, s: Source, pt: Checkpoint) {
   return (
+    !c.choices?.length &&
+    c.root === pt.root &&
     pt.branch === s.branch &&
     pt.revision === c.revision &&
     pt.stamp === (c.dirtyStamp || '') &&
@@ -430,6 +435,15 @@ async function finishStep(port: Port, s: Source, b: Book, r: Run, answer: string
   note(r, 'checking', '변경 범위와 결과를 검증하고 있어요.', 'Checking the changes and evidence.')
   await port.save(s, b)
   const ctx = await port.context(s, p.plan.goal)
+  if (ctx.root !== p.context.root || ctx.choices?.length) {
+    note(
+      r,
+      'review',
+      '대상 폴더가 바뀌어 검증을 중단했어요. 다시 계획하세요.',
+      'The target folder changed. Review the plan before checking it.'
+    )
+    return
+  }
   const collision = conflict(ctx, p) || ctx.concurrent > 0
   const limit = report.status === 'limited'
   const onHold = r.pause || port.cancelled(r.id) || collision || report.status === 'blocked' || limit
@@ -713,7 +727,12 @@ export async function recover(port: Port, s: Source, b: Book, id: string) {
     if (result.state === 'done' && parseResult(result.message, r).status === 'unknown')
       throw Error('NOT_CONFIRMED')
     const ctx = await port.context(s, p.plan.goal)
-    if (ctx.revision !== (r.checkpoint?.revision ?? p.context.revision) || conflict(ctx, p))
+    if (
+      ctx.root !== p.context.root ||
+      ctx.choices?.length ||
+      ctx.revision !== (r.checkpoint?.revision ?? p.context.revision) ||
+      conflict(ctx, p)
+    )
       throw Error('CHANGED')
     r.pause = false
     delete r.recovery

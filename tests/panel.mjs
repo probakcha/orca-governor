@@ -68,12 +68,23 @@ const request = async (name, data) => {
       return { ok: true, data: book }
     case 'draft': {
       const { lang, mode, goal } = data
+      last.draft = data
+      const clarify = mode === 'ask' && goal === '이 프로젝트의 코드를 확인해줘'
+      const trace =
+        mode === 'ask'
+          ? {
+              origin: 'workspace',
+              enabled: data.policy.askCode,
+              files: data.policy.askCode ? ['src/Orders.ts:12–25', 'docs/guide.md:3–10'] : [],
+              health: { version: '2.1.0', status: 'running', restarts: 0, consent: false }
+            }
+          : undefined
       const p = await draft(
         {
           goal,
           lang,
           mode,
-          context,
+          context: clarify ? { ...context, choices: ['store', 'orders'] } : context,
           providers,
           source,
           stats: [],
@@ -95,7 +106,7 @@ const request = async (name, data) => {
               })
       )
       if (['auto', 'plan'].includes(mode)) book.preview = p
-      return { ok: true, data: { preview: p } }
+      return { ok: true, data: { preview: p, trace } }
     }
     case 'start':
       assert.equal(data.key, book.preview.key)
@@ -151,8 +162,28 @@ assert.ok($('#goal').value.includes('improved'))
 await click('#undo')
 assert.equal($('#goal').value, '메모 추가')
 await click('[data-mode="ask"]')
+assert.match($('#hint').textContent, /읽기 전용/)
 await click('#submit')
 assert.ok($('#transient').textContent.includes('<img') && !$('#transient img'))
+assert.match($('#transient').textContent, /참고한 파일 2개 · Codex/)
+assert.match($('#transient').textContent, /src\/Orders.ts:12–25/)
+assert.match($('#transient').textContent, /실행하지 않음/)
+assert.equal($('#transient details').open, false)
+assert.equal(last.draft.policy.askCode, true)
+await click('#options')
+await click('[data-setting="askCode"]')
+await click('[data-action="close"]')
+await click('#submit')
+assert.equal(store.get('prefs.abc').askCode, false)
+assert.equal(last.draft.policy.askCode, false)
+assert.doesNotMatch($('#transient').textContent, /src\/Orders.ts/)
+assert.match($('#hint').textContent, /파일 내용은 제외/)
+type('#goal', '이 프로젝트의 코드를 확인해줘')
+await click('#submit')
+assert.equal($('#transient').querySelectorAll('[data-project]').length, 2)
+await click('[data-project="orders"]')
+assert.match(last.draft.goal, /대상 폴더 · orders$/)
+assert.equal(outbound.filter((n) => n === 'start').length, 0)
 await click('[data-mode="plan"]')
 type('#goal', '주문 목록 엑셀 다운로드')
 await click('#submit')
@@ -268,5 +299,5 @@ await click('[data-action="report"]')
 assert.match(last.report, /abc123/)
 dom.window.close()
 console.log(
-  'OK: hydration, empty input guard, budget, enhancement, undo, Ask, XSS, plan/clarify, save, consent, auto, review, pin, language, clean-up'
+  'OK · review scope, excerpts, project choice, privacy, XSS, planning, accounts, handoff, history and locales'
 )

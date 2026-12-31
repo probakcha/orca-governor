@@ -490,6 +490,13 @@ test('worker upgrades an interrupted v1 chat without new execution or loss of me
       assert.deepEqual(book.stats, stats)
       assert.equal(object(book.run).phase, 'paused')
       assert.equal(object(book.run).recovery, 'session')
+      const dismissed = object(
+        object(await app.request('clear', { workspace: key, history: false })).data
+      )
+      assert.deepEqual(dismissed.history, history)
+      assert.deepEqual(dismissed.stats, stats)
+      assert.equal(dismissed.preview, null)
+      assert.equal(object(dismissed.run).phase, 'paused')
       assert.equal(host.callsOf('agent.launch').length, 0)
       const config = { pools: [group()], selected: 'public', revision: 'r1' }
       const payload = { workspace: key, groups: config }

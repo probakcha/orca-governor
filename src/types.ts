@@ -61,6 +61,7 @@ export type Preferences = {
   knownOnly: boolean
   verifyFirst: boolean
   autoCheck?: boolean
+  askCode?: boolean
   pool?: Pool
   groupRevision?: string
 }
@@ -91,6 +92,11 @@ export type Source = {
   selector: string
 }
 export type Context = {
+  /** Only workspace-relative paths are safe to include in a preview or checkpoint. */
+  root?: string
+  choices?: string[]
+  tools?: string[]
+  governorVersion?: string
   stack: string[]
   hints: string[]
   paths: string[]
@@ -161,6 +167,7 @@ export type StepResult = {
   observed?: number
 }
 export type Checkpoint = {
+  root?: string
   branch: string
   revision: string
   dirty: string[]
@@ -294,6 +301,7 @@ export function preferences(input: unknown): Preferences {
     blocked: lines(d.blocked, 50, 64).filter(safeId),
     knownOnly: d.knownOnly === true,
     autoCheck: d.autoCheck === true,
+    askCode: d.askCode !== false,
     verifyFirst:
       d.verifyFirst === true &&
       typeof d.check === 'string' &&

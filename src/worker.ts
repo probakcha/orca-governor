@@ -19,6 +19,8 @@ import { groupKey, normalizeGroups, selection } from './accounts.ts'
 import { LaunchGate, checkPolicy, hostBusy } from './gate.ts'
 import type { Port } from './engine.ts'
 import { draft, prepare } from './planning.ts'
+import { reviewFor, reviewTrace } from './review.ts'
+import { decideHelper } from './router.ts'
 import type { Plan } from './types.ts'
 
 const fingerprint = (s: Source) =>
@@ -191,7 +193,7 @@ export default function activate(orca: OrcaWorkerApi) {
       )
     },
     call: (s, args) => cli(s.path, args, args[1] === 'launch' ? 50000 : 10000),
-    context: async (s, goal) => {
+    context: async (s, goal, readOnly) => {
       const rows = await all()
       if (!rows.some((w) => w.id === s.id && w.path === s.path && str(w.branch, 90) === s.branch))
         throw new Error('FOCUS_CHANGED')
@@ -205,7 +207,8 @@ export default function activate(orca: OrcaWorkerApi) {
         s,
         peers.filter((v) => v !== null),
         busy,
-        goal
+        goal,
+        readOnly
       )
       for (const [key, claim] of claims) {
         if (key !== fingerprint(s) && claim.project === projectOf(s))
@@ -216,6 +219,7 @@ export default function activate(orca: OrcaWorkerApi) {
     },
     verify: async (s, ctx, p) => {
       await port.verifyPolicy?.(s, p)
+      if (ctx.choices?.length || ctx.root !== p.context.root) throw Error('CHANGED')
       return verify(s, ctx, p.policy.check, p.lang)
     },
     cancelled: (id) => !alive || cancelled.has(id),
@@ -374,7 +378,7 @@ export default function activate(orca: OrcaWorkerApi) {
       const b = await load(s)
       if (b.run && active(b.run.phase)) throw new Error('ALREADY_ACTIVE')
       const [context, providers, config] = await Promise.all([
-        port.context(s, goal),
+        port.context(s, goal, mode === 'ask'),
         getProviders(s),
         groups(s)
       ])
@@ -384,15 +388,34 @@ export default function activate(orca: OrcaWorkerApi) {
       if (group) policy.pool = group
       if (group && mode === 'ask') throw Error('ASK_POOL')
       await checkConsent(s, policy.autoCheck)
+      const planners = cliPlanners(s)
+      const saved = object(await orca.storage.get('prefs.' + fingerprint(s)))
+      const reading =
+        mode === 'ask'
+          ? await reviewFor(
+              s,
+              context,
+              goal,
+              x.policy != null &&
+                object(x.policy).askCode === true &&
+                saved.askCode !== false &&
+                !!decideHelper(policy, providers, planners),
+              signal
+            )
+          : undefined
+      if (signal.aborted) throw Error('ABORTED')
+      await focused(fingerprint(s))
+      checkPolicy(policy, await groups(s))
       const params = {
         goal,
         mode,
         lang: lang as 'ko' | 'en',
         policy,
         source: s,
-        context,
+        context: reading?.context || context,
+        review: reading?.review,
         providers,
-        planners: cliPlanners(s),
+        planners,
         stats: b.stats
       }
       const memo = advice.get(fingerprint(s))
@@ -400,9 +423,15 @@ export default function activate(orca: OrcaWorkerApi) {
         lang,
         goal,
         policy,
+        context.root,
+        context.choices,
         context.revision,
+        context.dirtyStamp,
         context.dirty,
         context.stack,
+        context.hints,
+        context.checks,
+        context.tools,
         context.paths
       ])
       const p =
@@ -414,8 +443,12 @@ export default function activate(orca: OrcaWorkerApi) {
         advice.set(fingerprint(s), { key: cacheKey, until: Date.now() + 5 * 60000, plan: p.plan })
         if (advice.size > 8) advice.delete(advice.keys().next().value!)
       }
-      if (mode === 'ask' || mode === 'enhance') return { preview: p }
       await focused(fingerprint(s))
+      if (mode === 'ask' && reading) {
+        checkPolicy(policy, await groups(s))
+        return { preview: p, trace: reviewTrace(reading.review) }
+      }
+      if (mode === 'enhance') return { preview: p }
       await port.verifyPolicy?.(s, p)
       b.preview = p
       await report(s, b)
@@ -450,14 +483,17 @@ export default function activate(orca: OrcaWorkerApi) {
     cancelled.add(b.run.id)
     if (!locked.has(fingerprint(s)))
       await guard(s, async () => {
-        stop(b.run!)
-        await report(s, b)
+        const current = await load(s)
+        if (!current.run || current.run.id !== x.run || !active(current.run.phase)) return
+        stop(current.run)
+        await report(s, current)
+        b.run = current.run
       })
     return b
   })
   on('clear', async (x) => {
+    if (!str(x.workspace)) throw new Error('FOCUS_CHANGED')
     const s = await focused(str(x.workspace))
-    if (!x.workspace) throw new Error('FOCUS_CHANGED')
     return guard(s, async () => {
       const b = await load(s)
       if (b.run && active(b.run.phase)) throw new Error('ALREADY_ACTIVE')
@@ -465,11 +501,11 @@ export default function activate(orca: OrcaWorkerApi) {
         advice.delete(fingerprint(s))
         await orca.storage.delete(recordKey(s))
         orca.panels.post('governor.update', { workspace: fingerprint(s) })
-      } else {
-        b.preview = null
-        await report(s, b)
+        return initialBook()
       }
-      return initialBook()
+      b.preview = null
+      await report(s, b)
+      return b
     })
   })
   on('recheck', async (x) => {

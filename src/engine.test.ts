@@ -149,6 +149,27 @@ test('auto requires review for selected project commands and sensitive goals', a
     assert.equal(w.launches.length, 0)
   }
 })
+test('a changed or ambiguous target never launches or verifies against a different project', async () => {
+  const x = setup()
+  x.p.context.root = 'first'
+  x.c.root = 'second'
+  await assert.rejects(x.start(), /CHANGED/)
+  assert.equal(x.launches.length, 0)
+  x.c.root = 'first'
+  await x.start()
+  assert.ok(x.launches[0].at(-1)?.includes('workspace-relative folder: "first"'))
+  assert.equal(x.run().checkpoint?.root, 'first')
+  let checked = false
+  x.port.verify = async () => {
+    checked = true
+    return []
+  }
+  x.c.choices = ['first', 'second']
+  await x.tick()
+  assert.equal(checked, false)
+  assert.equal(x.run().phase, 'review')
+  assert.equal(x.launches.length, 1)
+})
 test('one-time launch, polling, verification, and local history', async () => {
   const w = setup()
   await w.start()
