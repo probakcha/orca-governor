@@ -605,7 +605,7 @@ test('revoking a workspace test grant or changing a project group invalidates a 
       .update(JSON.stringify([id, path]))
       .digest('hex')
       .slice(0, 32)
-    for (const changed of ['tests', 'project']) {
+    for (const changed of ['tests', 'project', 'planCode', 'allowUltra', 'allowPersistent']) {
       const preview = {
         key: 'k',
         workspace: id,
@@ -615,7 +615,7 @@ test('revoking a workspace test grant or changing a project group invalidates a 
         reviews: [],
         plan: { question: '', goal: 'Demo' },
         policy: {
-          ...preferences({ autoCheck: true }),
+          ...preferences({ autoCheck: changed === 'tests', [changed]: true }),
           groupRevision: changed === 'project' ? 'stale' : ''
         }
       }

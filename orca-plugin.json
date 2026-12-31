@@ -2,8 +2,8 @@
   "manifestVersion": 2,
   "id": "governor",
   "name": "Governor",
-  "version": "3.1.0",
-  "description": "Plan and run a goal across your Orca accounts. Track model versions, reasoning effort and usage across sessions. Improve routing with verified project results. English / 한국어.",
+  "version": "4.0.0",
+  "description": "Turn a goal into a checked plan, choose models and accounts, adapt after verification, and compare token use. Optional Ultra and Persistent modes. English / 한국어.",
   "author": {
     "name": "probakcha",
     "url": "https://github.com/probakcha"
@@ -38,13 +38,13 @@
     },
     {
       "path": "assets/accounts-en.png",
-      "alt": "Four sample accounts showing remaining quota and the saved progress for a two-step task.",
-      "caption": "Choose a project group once. See usage, reset times and the next step when you need them."
+      "alt": "Sample account quotas and separate Codex Ultra and Persistent settings.",
+      "caption": "Allow Ultra for delegation, Persistent for extended work, or both. Each starts off."
     },
     {
       "path": "assets/accounts-ko.png",
-      "alt": "예시 계정의 잔여량, 초기화 시각과 진행 중인 작업의 인계 기록.",
-      "caption": "계정과 사용량, 저장한 작업을 한곳에서 확인하세요."
+      "alt": "예시 계정의 잔여량과 Ultra 및 Persistent 개별 설정 화면.",
+      "caption": "Ultra와 Persistent를 따로 허용하거나 하나로 고정하세요. 기본은 둘 다 꺼짐입니다."
     }
   ],
   "engines": {

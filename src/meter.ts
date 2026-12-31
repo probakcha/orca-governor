@@ -1,4 +1,4 @@
-import { list, object, safeId, safeModel, str } from './types.ts'
+import { knownEffort, list, object, safeId, safeModel, str } from './types.ts'
 import { localKey } from './session-files.ts'
 import type { SessionDetails } from './session-files.ts'
 import type { ModelSlice } from './session-metadata.ts'
@@ -17,6 +17,7 @@ export type Usage = {
   reasoning?: number
   usd?: number
   model?: string
+  effort?: string
   mixed?: boolean
 }
 
@@ -58,6 +59,11 @@ export function providerUsage(agent: string, reply: ProcessResult): Usage | unde
     const values: Usage = { source: 'provider' }
     const reported = str(result.model, 190)
     if (safeModel(reported)) values.model = reported
+    const effort = str(
+      result.reasoning_effort ?? result.effort ?? object(result.reasoning).effort,
+      24
+    ).toLowerCase()
+    if (knownEffort(effort)) values.effort = effort
     const input = tokens(usage.input_tokens),
       output = tokens(usage.output_tokens)
     if (input !== undefined) values.input = input

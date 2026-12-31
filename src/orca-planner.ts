@@ -122,8 +122,50 @@ export function backgroundRequest(route: Route, prompt: string) {
   }
 }
 
+// Read only a structured error envelope. User text, model replies and raw
+// stderr are never availability signals.
+function failureCode(data: string) {
+  const last = data.trim().split(/\r?\n/).at(-1)
+  if (!last) return
+  let row
+  try {
+    row = object(JSON.parse(last))
+  } catch {
+    return
+  }
+  if (
+    !['turn.failed', 'error'].includes(String(row.type)) &&
+    row.event !== 'error' &&
+    row.is_error !== true &&
+    !row.error
+  )
+    return
+  const err = object(row.error)
+  const reason = String(err.code ?? err.type ?? err.status ?? row.code ?? row.status ?? '').toLowerCase()
+  if (
+    /^(?:429|rate_limit_exceeded|rate_limit_error|insufficient_quota|usage_limit_reached|resource_exhausted)$/.test(
+      reason
+    )
+  )
+    return 'PROVIDER_LIMIT'
+  if (/^(?:401|authentication_error|invalid_api_key|unauthenticated|token_expired)$/.test(reason))
+    return 'PROVIDER_AUTH'
+  if (/^(?:50[0234]|overloaded_error|server_error|service_unavailable|unavailable)$/.test(reason))
+    return 'PROVIDER_DOWN'
+}
 export function plannerAnswer(agent: string, r: ProcessResult) {
-  if (r.code || r.cut) throw Error('UNCONFIRMED_ANSWER')
+  if (r.cut) throw Error('UNCONFIRMED_ANSWER')
+  const failure = failureCode(r.stdout)
+  if (failure) throw Error(failure)
+  if (r.code) throw Error('UNCONFIRMED_ANSWER')
+  try {
+    return finalMessage(agent, r)
+  } catch (e) {
+    if (e instanceof SyntaxError) throw Error('UNCONFIRMED_ANSWER')
+    throw e
+  }
+}
+function finalMessage(agent: string, r: ProcessResult) {
   const valid = (v: unknown) => {
     if (typeof v !== 'string' || !v.trim() || v.length > 16000) throw Error('UNCONFIRMED_ANSWER')
     return v.trim()

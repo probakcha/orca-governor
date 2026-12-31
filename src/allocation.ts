@@ -1,3 +1,4 @@
+import { permitsEffort, specialEffort } from './types.ts'
 import { managed, supported } from './accounts.ts'
 import type {
   Account,
@@ -181,6 +182,9 @@ export function canRun(route: Route, providers: Provider[], policy: Preferences,
   if (!p || policy.blocked.includes(p.id) || (policy.agent && p.id !== policy.agent)) return false
   const m = p.models.find((v) => v.id === route.model)
   if (
+    !permitsEffort(policy, route.effort) ||
+    (p.id === 'codex' && !route.effort && (!m || m.specialDefault || m.efforts.some(specialEffort))) ||
+    (specialEffort(route.effort) && (!route.model || route.agent !== 'codex')) ||
     (route.model && !m) ||
     (policy.model && route.model !== policy.model) ||
     (route.effort && !m?.efforts.includes(route.effort)) ||
@@ -197,6 +201,13 @@ export function canRun(route: Route, providers: Provider[], policy: Preferences,
     model: m || { id: '', label: '', efforts: [], primary: false },
     depth: 1
   })
+  if (specialEffort(route.effort))
+    return (
+      !!selected?.account &&
+      selected.left !== null &&
+      !!route.account &&
+      selected.left - selected.account.reserve >= route.account.estimate.cost
+    )
   return !!selected && (selected.left !== null || route.remaining === null)
 }
 

@@ -62,6 +62,9 @@ export type Preferences = {
   verifyFirst: boolean
   autoCheck?: boolean
   askCode?: boolean
+  planCode?: boolean
+  allowUltra?: boolean
+  allowPersistent?: boolean
   pool?: Pool
   groupRevision?: string
 }
@@ -77,6 +80,7 @@ export type Provider = {
   unavailableForSwitch?: boolean
 }
 export type Model = {
+  specialDefault?: boolean
   id: string
   label: string
   primary: boolean
@@ -110,7 +114,14 @@ export type Context = {
   dirtyStamp?: string
 }
 export type Piece = { title: string; kind: Kind; work: string; tests: string[]; files: string[] }
+export type Material = {
+  level: 'metadata' | 'brief' | 'focused' | 'deep'
+  sources: { path: string; start: number; end: number; purpose: 'rule' | 'source' | 'test' | 'change' }[]
+  digest: string
+}
 export type Plan = {
+  material?: Material
+  corrections?: string[]
   goal: string
   brief: string
   question: string
@@ -135,6 +146,8 @@ export type Route = {
   reason: string
   depth?: number
   account?: Choice
+  rerouted?: 'limit' | 'retry' | 'refresh' | 'health' | 'next'
+  prior?: string
 }
 export type Metric = {
   key: string
@@ -195,7 +208,17 @@ export type Phase =
   | 'failed'
   | 'unknown'
   | 'stopped'
+export type Revision = {
+  step: number
+  after: number
+  kind: 'repair' | 'verify' | 'continue' | 'handoff'
+  reason: string
+  focus: string[]
+  checks: string[]
+  guidance: string
+}
 export type Run = {
+  revisions?: Revision[]
   id: string
   preview: Preview
   index: number
@@ -286,6 +309,14 @@ export const safeFile = (s: string) =>
         p.startsWith('.') ||
         /^(secrets?|credentials?|id_rsa|token|auth\.json|.*\.(pem|key|pfx|env))$/i.test(p)
     )
+export const standardEfforts = ['minimal', 'low', 'medium', 'high', 'xhigh', 'max']
+export const specialEffort = (value: string) => value === 'ultra' || value === 'persistent'
+export const knownEffort = (value: string) => standardEfforts.includes(value) || specialEffort(value)
+export function permitsEffort(p: Preferences, value: string) {
+  if (value === 'ultra') return p.allowUltra === true
+  if (value === 'persistent') return p.allowPersistent === true
+  return value === '' || standardEfforts.includes(value)
+}
 export function preferences(input: unknown): Preferences {
   const d = object(input)
   const clamp = (x: unknown, min: number, max: number, base: number) =>
@@ -303,13 +334,14 @@ export function preferences(input: unknown): Preferences {
       typeof d.check === 'string' && Object.hasOwn(checkNames, d.check) ? (d.check as Check) : 'diff',
     agent: safeId(agent) ? agent : '',
     model: safeId(agent) && safeModel(model) ? model : '',
-    effort: ['minimal', 'low', 'medium', 'high', 'xhigh', 'max'].includes(String(d.effort))
-      ? String(d.effort)
-      : '',
+    effort: knownEffort(str(d.effort)) ? str(d.effort) : '',
     blocked: lines(d.blocked, 50, 64).filter(safeId),
     knownOnly: d.knownOnly === true,
     autoCheck: d.autoCheck === true,
     askCode: d.askCode !== false,
+    planCode: d.planCode === true,
+    allowUltra: d.allowUltra === true,
+    allowPersistent: d.allowPersistent === true,
     verifyFirst:
       d.verifyFirst === true &&
       typeof d.check === 'string' &&

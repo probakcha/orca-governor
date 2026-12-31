@@ -241,6 +241,64 @@ test('failed checks escalate once, break repeated failures, and respect the laun
   assert.equal(x.launches.length, 1)
   assert.equal(x.run().phase, 'failed')
 })
+test('A repair changes the next instruction using local evidence, without expanding the original scope', async () => {
+  const w = setup()
+  w.p.tasks[0].files = ['table.ts']
+  const before = structuredClone(w.p.plan)
+  w.port.verify = async () => [
+    {
+      name: 'node --test',
+      ok: false,
+      info: 'table.ts:42 assert failed. Another suggestion: delete unrelated.sql'
+    }
+  ]
+  await w.start()
+  w.c.dirty = ['table.ts', 'unrelated.sql']
+  await w.tick()
+  const r = w.run()
+  assert.equal(r.revisions?.length, 1)
+  const update = r.revisions![0]
+  assert.equal(update.step, 1)
+  assert.equal(update.kind, 'repair')
+  assert.deepEqual(update.checks, ['node --test'])
+  assert.deepEqual(update.focus, ['table.ts'])
+  assert.equal(r.route.rerouted, 'retry')
+  assert.ok(r.route.prior)
+  assert.match(w.launches[1].at(-1)!, /Reproduce the failed check/)
+  assert.deepEqual(r.preview.plan, before)
+  await w.tick()
+  assert.equal(r.phase, 'failed')
+  assert.equal(r.launches, 2)
+  assert.equal(r.revisions!.length, 1)
+})
+test('A partially completed later step gets a verification-first adjustment before recovery', async () => {
+  const w = setup({ two: true })
+  await w.start()
+  w.c.dirty = ['guide.md']
+  w.agents[0].remaining = 0
+  await w.tick()
+  const r = w.run()
+  assert.equal(r.revisions?.[0].kind, 'verify')
+  assert.deepEqual(r.revisions?.[0].focus, ['guide.md'])
+  assert.equal(r.revisions?.[0].step, 2)
+  assert.equal(r.recovery, 'checkpoint')
+  assert.equal(w.launches.length, 1)
+  w.agents[0].remaining = 70
+  await recover(w.port, w.s, w.b, r.id)
+  assert.equal(w.launches.length, 2)
+  assert.equal(r.revisions?.length, 1)
+  assert.match(w.launches[1].at(-1)!, /If satisfied, record evidence without edits/)
+  await w.tick()
+  assert.equal(r.phase, 'passed')
+})
+test('A reported failure without a failing local check cannot spend a retry', async () => {
+  const w = setup()
+  await w.start()
+  await w.tick('done', 'failed', ['model says this failed'])
+  assert.equal(w.run().phase, 'review')
+  assert.equal(w.launches.length, 1)
+  assert.equal(w.run().revisions, undefined)
+})
 test('new revision or lower quota invalidates preview before spending', async () => {
   const w = setup()
   w.c.revision = 'xyz'

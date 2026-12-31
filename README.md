@@ -1,4 +1,4 @@
-# Governor 3.1.0 for Orca
+# Governor 4.0.0 for Orca
 
 [한국어 안내](README.ko.md) · [Plugin page](https://orca.dev/plugins/probakcha/orca-governor) · [Releases](https://github.com/probakcha/orca-governor/releases)
 
@@ -19,10 +19,10 @@ orca plugin update probakcha.governor
 For a new GitHub installation, review the access notice and run the approval command Orca prints only if you agree.
 
 ```sh
-orca plugin install probakcha/orca-governor@v3.1.0
+orca plugin install probakcha/orca-governor@v4.0.0
 ```
 
-Version 3.1 uses the same Orca permissions as 3.0, including `history:read` for session totals. Reading local session files requires a separate opt-in for each workspace. Review the access shown by Orca when upgrading. Open with `orca plugin open probakcha.governor`. The update preserves workspace preferences, history, account groups and statistics. Regenerate an old preview for current project and account information. There is no automatic replay on upgrade. Governor supports local folders and Git worktrees. SSH, WSL and paired servers are excluded.
+Version 4.0 uses the same Orca permissions as 3.1, including `history:read` for session totals. Reading local session files requires a separate opt-in for each workspace. Review the access shown by Orca when upgrading. Open with `orca plugin open probakcha.governor`. The update preserves workspace preferences, history, account groups and statistics. Regenerate an old preview for current project and account information. There is no automatic replay on upgrade. Governor supports local folders and Git worktrees. SSH, WSL and paired servers are excluded.
 
 ## From goal to result
 
@@ -31,6 +31,25 @@ Version 3.1 uses the same Orca permissions as 3.0, including `history:read` for 
 - **Enhance** expands a request with acceptance criteria. **Undo** restores the original. Import UTF-8 Markdown or plain text up to 6,000 characters with the paperclip.
 - **Ask** answers questions about the project without starting implementation. It also works with a selected account group.
 - Ctrl or ⌘ with Enter submits the current mode. Switch between English and Korean at the top of the panel.
+
+## Choose Ultra and Persistent separately
+
+Open **Settings → Models, limits & verification → Codex execution**. Both options start off for new installations and upgrades. Each is independent and saved per workspace.
+
+| Option | When Auto considers it |
+| --- | --- |
+| Ultra | Complex work involving multiple modules or parallel tasks. Codex can delegate to other agents. |
+| Persistent | Explicit requests to keep working for a long time. The current step still has acceptance criteria and stop conditions. |
+
+Enable either or both. **Reasoning effort → Auto** selects one effort per launch and keeps simple tasks on ordinary levels. Economy and high-impact work skip automatic selection of these options. To require one, select it under **Reasoning effort**. A pinned effort holds the launch if it loses support or would cross the reserve.
+
+Governor uses the live Orca catalog and requires a supporting Codex model and known quota. Delegation and long-running work can increase usage. The launch limit counts implementation requests sent by Governor. It cannot cap internal delegation or tokens. Ask, planning and analytics use a separate background planner with ordinary reasoning levels.
+
+## How requests and verification shape the plan
+
+- For “Fix the typo, do not deploy”, routing considers the typo while execution keeps the complete request. Governor checks drafts for common conflicts with export scope, formats, numbers, protected files and dependency restrictions. A clear conflict discards the generated draft, shows a local replacement and holds Auto for review. These English and Korean checks are heuristic. Use **Plan** to review important requirements.
+- **Settings → Share excerpts for Enhance and planning** starts off. Enabling it lets Enhance, Plan and the planning stage of Auto send excerpts from project guides, related implementations, tests and changed files to the planner. The limits are 2 files and 2,500 characters for brief requests, 4 and 6,000 for typical work, or 7 and 12,000 for complex work. Expand **Planner** for file names and line ranges. Changes to the excerpts invalidate reuse.
+- **Plan adjustments** explains what to check next. A file already changed in an earlier step prompts verification before additional edits. A failed local check can trigger one targeted repair using the same criteria. Adjustments stay within the authorized steps and launch budget. Uncertain outcomes and repeated failures stop further attempts.
 
 ## Planning with Orca accounts
 
@@ -43,7 +62,8 @@ Version 3.1 uses the same Orca permissions as 3.0, including `history:read` for 
 - Auto selection and project groups require known quota. A manually selected provider outside a group can use an active account with unknown quota when **Require known quota** is off.
 - The progress line shows the selected model and adds elapsed time after 20 seconds. The panel continues waiting on the same job without sending another model request. Expand **Planner** or the source details under an answer for the background status, masked account and routing reason. A successful plan can be reused for up to five minutes while the goal, project snapshot, policy and route match. Ask replies are never reused.
 - The model has up to two minutes for routine replies and four minutes for long inputs or high reasoning effort. Project analysis and account checks run separately. You can **Cancel** at any time.
-- If there is no eligible route or no complete reply, Ask shows **No final answer** and the reason. Open the details for prepared files and local status. Planning shows a local draft and holds automatic execution for review. It neither retries the message nor falls back to a separate login.
+- If there is no eligible route or no complete reply, Ask shows **No final answer** and the reason. Open the details for prepared files and local status. Planning shows a local draft and holds automatic execution for review. No automatic resend occurs after a request has started.
+- Each workspace temporarily excludes a busy provider, unavailable login or repeatedly failing model. These health signals stay in memory. A known failure before sending can select one other permitted route. With excerpts, the provider must stay the same. A login switch, cancellation, ambiguous outcome or sent request ends any automatic fallback.
 
 ## Ask about the code
 
@@ -65,6 +85,8 @@ Expand **Model performance**. It opens on **Governor only** for the past 30 days
 - **Requests** connects Ask, Enhance, planning, implementation and retries. Select the token count or ID under a reply to open its record. Topics and IDs are automatic. You can add a short local name, rate answer accuracy or mark plans as helpful. Press the same rating again to undo it.
 - **Analysis** compares models within one project, role, task type and difficulty. It highlights differences only with at least five first checks or ratings for each candidate and a clear gap. User ratings and local checks have separate denominators.
 - **Analyze with AI** sends the planner aggregated numbers for the current filters, limited to the 48 most-used combinations. It omits prompts, responses, code, aliases, account and workspace identifiers and other sessions. This optional request can consume quota and is recorded separately. It is excluded from subsequent analysis and adaptive routing. The last matching analysis can be reused from worker memory if the aggregates, settings and route are unchanged.
+
+Expand **Requests** to see retry tokens, time and known estimates within the totals. Each call's **Measurement details** shows how the model and effort were identified and why a route changed. Assigned-only models receive less weight in routing. Mismatched model or effort reports stay out of automatic learning.
 
 **Measurement.** A provider-reported model takes precedence over the requested model. The original route stays visible. Multi-model totals are shown separately and excluded from model recommendations and AI analysis. A route mismatch stays out of automatic learning. Background calls use counters reported by the provider tool. Implementation totals require one local session with a matching workspace, provider, unique dispatch marker and time window. A renamed session, missing history or ambiguous match can leave usage unknown. Cache and reasoning counts can overlap with input or output. Governor avoids adding them twice. Provider-supplied USD estimates are separate from bills and subscription quota changes.
 
@@ -98,7 +120,7 @@ Groups apply to the project's worktrees, or just the current workspace when ther
 
 **Account changes affect the entire Orca host.** Governor can select a Codex or Claude login between launches. It checks for other active work on that provider and verifies the selected identity, model and remaining quota before sending work. It pauses if it cannot confirm a switch. The selected login stays active and other chats may use it on their next turn. Antigravity uses the current shared login only. External account changes and Orca's own automatic switching are outside the plugin's control. Use separate hosts for strict organizational isolation.
 
-![Sample account dashboard and saved progress during handoff](assets/accounts-en.png)
+![Sample account quotas and independent Codex routing options](assets/accounts-en.png)
 
 <details>
 <summary>Routing strategies and reserves</summary>
@@ -138,9 +160,9 @@ Governor is an independent community plugin. Its trusted Node worker runs with t
 
 The planner checks that the provider CLI login matches the account selected in Orca. Governor does not read credential files or authentication tokens. AI planning requires a compatible local Codex, Claude or Antigravity CLI. If the account cannot be confirmed, Governor withholds the request. It never retries in a chat when a tool is unavailable or a reply cannot be verified.
 
-The planner runs in a temporary directory outside the workspace. It passes the goal, stack, file names, available checks and enabled Ask excerpts through standard input. It restricts tool use, checks for a completed response and cleans up the temporary directory. **Cancel** stops the background request. Work already processed may still count toward usage.
+The planner runs in a temporary directory outside the workspace. It passes the goal, stack, file names, available checks and excerpts enabled for the current mode through standard input. It restricts tool use, checks for a completed response and cleans up the temporary directory. **Cancel** stops the background request. Work already processed may still count toward usage.
 
-**Code sharing in Ask is on by default.** Turn off **Settings → Include relevant code and documents in Ask** to omit file contents. Only Ask can send excerpts, up to seven files and 12,000 characters total. In a Git repository it samples tracked files. Governor filters hidden paths, symbolic links, generated files, common credential files and lines resembling secrets. Filtering is imperfect. Disable excerpts before asking about a repository with sharing restrictions.
+**Code sharing in Ask is on by default.** Turn off **Settings → Include relevant code and documents in Ask** to omit file contents. Ask can send up to seven files and 12,000 characters total, independently of the planning option. In a Git repository it samples tracked files. Governor filters hidden paths, symbolic links, generated files, common credential files and lines resembling secrets. Filtering is imperfect. Disable both sharing options for repositories with sharing restrictions.
 
 Governor keeps Ask replies and excerpts out of its saved plans and history. Provider and CLI retention policies and charges apply. **Implementation prompts remain in the Orca work chat and may be visible in local process arguments.** Keep secrets out of prompts.
 

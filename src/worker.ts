@@ -1,8 +1,11 @@
 import type { JsonValue, OrcaWorkerApi } from 'orca/worker'
 import { isDeepStrictEqual } from 'node:util'
 import { createHash, randomUUID } from 'node:crypto'
-import { active, initialBook, list, object, str, preferences } from './types.ts'
-import type { Book, Mode, Provider, Source, RecordValue } from './types.ts'
+import { specialEffort, active, initialBook, list, object, str, preferences } from './types.ts'
+import { Availability, askAvailable } from './availability.ts'
+import { planningReview, verifyMaterial } from './material.ts'
+import { canRun } from './allocation.ts'
+import type { Preferences, Book, Mode, Provider, Source, RecordValue } from './types.ts'
 import {
   cli,
   accountCall,
@@ -42,6 +45,16 @@ const running = new Map<string, Source>()
 const cancelled = new Set<string>()
 const locked = new Set<string>()
 const cache = new Map<string, { until: number; data: Provider[] }>()
+const availability = new Map<string, Availability>()
+function plannerHealth(key: string) {
+  let health = availability.get(key)
+  if (!health) {
+    health = new Availability()
+    availability.set(key, health)
+  }
+  if (availability.size > 12) availability.delete(availability.keys().next().value!)
+  return health
+}
 const advice = new Map<string, { key: string; until: number; plan: Plan }>()
 const claims = new Map<
   string,
@@ -87,9 +100,11 @@ export default function activate(orca: OrcaWorkerApi) {
   }
   const gate = new LaunchGate()
   const groups = async (s: Source) => normalizeGroups(await orca.storage.get(groupKey(projectOf(s))))
-  const checkConsent = async (s: Source, allow?: boolean) => {
-    if (allow && object(await orca.storage.get('prefs.' + fingerprint(s))).autoCheck !== true)
-      throw Error('REVIEW_REQUIRED')
+  const checkConsent = async (s: Source, policy: Preferences) => {
+    const keys = ['autoCheck', 'allowUltra', 'allowPersistent', 'planCode'] as const
+    if (!keys.some((k) => policy[k])) return
+    const saved = object(await orca.storage.get('prefs.' + fingerprint(s)))
+    if (keys.some((k) => policy[k] && saved[k] !== true)) throw Error('REVIEW_REQUIRED')
   }
   const signal = () => {
     void orca.host
@@ -184,7 +199,7 @@ export default function activate(orca: OrcaWorkerApi) {
     providers: (s) => getProviders(s, true),
     verifyPolicy: async (s, p) => {
       checkPolicy(p.policy, await groups(s))
-      await checkConsent(s, p.policy.autoCheck)
+      await checkConsent(s, p.policy)
     },
     cleanSample: async (s, r) =>
       !heldByOthers(s).some((c) => c.agent === r.agent) &&
@@ -202,10 +217,11 @@ export default function activate(orca: OrcaWorkerApi) {
           invalidate: () => cache.clear(),
           providerBusy: others,
           safe: async () => {
-            await checkConsent(s, p.policy.autoCheck)
+            await checkConsent(s, p.policy)
             if (port.cancelled(run.id) || editing.has(projectOf(s))) throw Error('IN_PROGRESS')
             const c = await port.context(s, p.plan.goal)
             if (c.concurrent || conflict(c, p)) throw Error('BUSY')
+            if (run.launches === 0) await verifyMaterial(s.path, p.plan.goal, c, p.plan.material)
             if (
               !run.checkpoint ||
               !unchanged(c, s, run.checkpoint) ||
@@ -227,7 +243,15 @@ export default function activate(orca: OrcaWorkerApi) {
         },
         run.route,
         p.policy,
-        send
+        async () => {
+          if (
+            specialEffort(run.route.effort) &&
+            !canRun(run.route, await getProviders(s, true), p.policy, true)
+          )
+            throw Error('ACCOUNT_UNAVAILABLE')
+          await checkConsent(s, p.policy)
+          await send()
+        }
       )
     },
     call: (s, args) => cli(s.path, args, args[1] === 'launch' ? 50000 : 10000),
@@ -529,7 +553,7 @@ export default function activate(orca: OrcaWorkerApi) {
       policy.groupRevision = config.revision
       const group = selection(config)
       if (group) policy.pool = group
-      if (needsWriter) await checkConsent(s, policy.autoCheck)
+      if (needsWriter) await checkConsent(s, policy)
       const key = fingerprint(s)
       const learned = await journal.learn(key, context.root)
       const aggregate = analyze
@@ -539,7 +563,9 @@ export default function activate(orca: OrcaWorkerApi) {
       const analysisPrompt = analyze ? reportPrompt(aggregate, lang) : ''
       const files = await plannerFiles(s, providers, policy.planner, policy.blocked)
       const planningProviders = providers.filter((p) => files.has(p.id))
+      const health = plannerHealth(key)
       const planner = plannerRoute({
+        health,
         goal,
         mode,
         lang,
@@ -581,7 +607,19 @@ export default function activate(orca: OrcaWorkerApi) {
                 !!planner,
               signal
             )
-          : undefined
+          : mode !== 'ask'
+            ? {
+                context,
+                review: await planningReview(
+                  s.path,
+                  goal,
+                  context,
+                  !!planner && policy.planCode === true && saved.planCode === true,
+                  signal
+                )
+              }
+            : undefined
+      if (mode !== 'ask' && policy.planCode && saved.planCode !== true) throw Error('REVIEW_REQUIRED')
       if (signal.aborted) throw Error('ABORTED')
       await focused(fingerprint(s))
       checkPolicy(policy, await groups(s))
@@ -594,28 +632,34 @@ export default function activate(orca: OrcaWorkerApi) {
         context: analyze ? { ...context, choices: [] } : reading?.context || context,
         review: analyze ? { enabled: false, origin: 'workspace' as const, files: [] } : reading?.review,
         planningProviders,
+        plannerHealth: health,
         providers,
         stats: b.stats,
         experience: learned
       }
       const memo = advice.get(key)
-      const cacheKey = JSON.stringify([
-        lang,
-        goal,
-        policy,
-        planner && [planner.agent, planner.account?.key, planner.model, planner.effort],
-        context.root,
-        context.choices,
-        context.revision,
-        context.dirtyStamp,
-        context.dirty,
-        context.stack,
-        context.hints,
-        context.checks,
-        context.tools,
-        context.paths
-      ])
-      const matching = mode !== 'ask' && memo && memo.key === cacheKey && memo.until > Date.now()
+      // A preflight can change the sender. Cache the answer only under the
+      // route that actually received it.
+      const cacheKey = (recipient: typeof planner) =>
+        JSON.stringify([
+          lang,
+          goal,
+          policy,
+          recipient && [recipient.agent, recipient.account?.key, recipient.model, recipient.effort],
+          context.root,
+          context.choices,
+          context.revision,
+          context.dirtyStamp,
+          reading?.review.material?.digest,
+          context.dirty,
+          context.stack,
+          context.hints,
+          context.checks,
+          context.tools,
+          context.paths
+        ])
+      const matching =
+        mode !== 'ask' && memo && memo.key === cacheKey(planner) && memo.until > Date.now()
       const safe = async () => {
         if (!alive || signal.aborted) throw Error('ABORTED')
         if (
@@ -626,109 +670,140 @@ export default function activate(orca: OrcaWorkerApi) {
         if (editing.has(projectOf(s))) throw Error('GROUP_CHANGED')
         await focused(key)
         checkPolicy(policy, await groups(s))
-        if (reading?.review.enabled && object(await orca.storage.get('prefs.' + key)).askCode === false)
-          throw Error('REVIEW_REQUIRED')
+        if (reading?.review.enabled) {
+          const live = object(await orca.storage.get('prefs.' + key))
+          if (mode === 'ask' ? live.askCode === false : live.planCode !== true)
+            throw Error('REVIEW_REQUIRED')
+        }
       }
-      let attempted = false
+      let attempted = false,
+        switched = false,
+        received = false
       const attempt: { row?: Activity } = {}
       let preview: Preview | undefined
       try {
         preview = matching
           ? prepare(params, memo.plan)
-          : await draft(params, signal, async (source, route, prompt) => {
-              await safe()
-              if (!route.account) throw Error('ACCOUNT_UNAVAILABLE')
-              const account = route.account
-              orca.panels.post(
-                'governor.planner',
-                {
-                  workspace: key,
-                  name: route.name,
-                  model: route.model,
-                  effort: route.effort
-                },
-                { panel }
-              )
-              attempted = true
-              // Hold quota for other workspaces while Orca processes this request.
-              // The login lease covers verification and spawning the bound process.
-              claims.set(key, {
-                project: projectOf(s),
-                files: [],
-                agent: route.agent,
-                member: account.key,
-                cost: account.estimate.cost
-              })
-              try {
-                return await askOrca(
-                  {
-                    file: files.get(route.agent) || '',
-                    sent: () => {
-                      const id = randomUUID()
-                      attempt.row = {
-                        id,
-                        goal: id,
-                        at: Date.now(),
-                        ms: 0,
-                        stage: analyze ? 'insight' : mode,
-                        topic: analyze ? 'insight' : topicFor(goal),
-                        kind: analyze ? 'analysis' : kindFor(goal),
-                        area: areaKey(params.context.root),
-                        ...who(route),
-                        outcome: 'failed'
-                      }
+          : await draft(params, signal, async (source, selected, prompt) =>
+              askAvailable({
+                route: selected,
+                health,
+                sent: () => !!attempt.row,
+                switched: () => switched,
+                aborted: () => !alive || signal.aborted,
+                alternative: analyze
+                  ? undefined
+                  : async (first) => {
+                      await safe()
+                      const updated = await getProviders(s, true)
+                      const eligible = updated.filter(
+                        (a) => files.has(a.id) && (!reading?.review.files.length || a.id === first.agent)
+                      )
+                      return plannerRoute({ ...params, providers: eligible, health })
                     },
-                    usage: (u) => {
-                      if (attempt.row) attempt.row.usage = u
+                send: async (route) => {
+                  await safe()
+                  if (!route.account) throw Error('ACCOUNT_UNAVAILABLE')
+                  const account = route.account
+                  orca.panels.post(
+                    'governor.planner',
+                    {
+                      workspace: key,
+                      name: route.name,
+                      model: route.model,
+                      effort: route.effort
                     },
-                    account: () => accountCall(s, ['list', '--agent', route.agent]),
-                    permit: (send) =>
-                      gate.withRoute(
-                        {
-                          account: (args) => accountCall(s, args),
-                          policies: () => groups(s),
-                          host: () => cli(s.path, ['agent', 'list'], 8000, signal),
-                          refresh: () => getProviders(s, true),
-                          invalidate: () => cache.clear(),
-                          providerBusy: () => heldByOthers(s).some((c) => c.agent === route.agent),
-                          safe,
-                          changed: async () => {
-                            advice.clear()
+                    { panel }
+                  )
+                  attempted = true
+                  // Hold quota for other workspaces while Orca processes this request.
+                  // The login lease covers verification and spawning the bound process.
+                  claims.set(key, {
+                    project: projectOf(s),
+                    files: [],
+                    agent: route.agent,
+                    member: account.key,
+                    cost: account.estimate.cost
+                  })
+                  try {
+                    const reply = await askOrca(
+                      {
+                        file: files.get(route.agent) || '',
+                        sent: () => {
+                          const id = randomUUID()
+                          attempt.row = {
+                            id,
+                            goal: id,
+                            at: Date.now(),
+                            ms: 0,
+                            stage: analyze ? 'insight' : mode,
+                            topic: analyze ? 'insight' : topicFor(goal),
+                            kind: analyze ? 'analysis' : kindFor(goal),
+                            area: areaKey(params.context.root),
+                            ...who(route),
+                            outcome: 'failed'
                           }
                         },
-                        route,
-                        planningPolicy(policy),
-                        send
-                      ),
-                    beforeSend: async () => {
-                      if (!canPlan(route, await getProviders(s, true), policy))
-                        throw Error('ACCOUNT_CHANGED')
-                      await safe()
+                        usage: (u) => {
+                          if (attempt.row) attempt.row.usage = u
+                        },
+                        account: () => accountCall(s, ['list', '--agent', route.agent]),
+                        permit: (send) =>
+                          gate.withRoute(
+                            {
+                              account: (args) => accountCall(s, args),
+                              policies: () => groups(s),
+                              host: () => cli(s.path, ['agent', 'list'], 8000, signal),
+                              refresh: () => getProviders(s, true),
+                              invalidate: () => cache.clear(),
+                              providerBusy: () => heldByOthers(s).some((c) => c.agent === route.agent),
+                              safe,
+                              changed: async () => {
+                                switched = true
+                                advice.clear()
+                              }
+                            },
+                            route,
+                            planningPolicy(policy),
+                            send
+                          ),
+                        beforeSend: async () => {
+                          if (!canPlan(route, await getProviders(s, true), policy))
+                            throw Error('ACCOUNT_CHANGED')
+                          await verifyMaterial(s.path, goal, context, reading?.review.material, signal)
+                          await safe()
+                        }
+                      },
+                      source,
+                      route,
+                      analysisPrompt || prompt,
+                      signal
+                    )
+                    received = true
+                    return reply
+                  } catch (e) {
+                    if (attempt.row && e instanceof Error) {
+                      if (e.message === 'TIMEOUT') attempt.row.outcome = 'timeout'
+                      else if (e.message === 'UNCONFIRMED_ANSWER') attempt.row.outcome = 'unconfirmed'
                     }
-                  },
-                  source,
-                  route,
-                  analysisPrompt || prompt,
-                  signal
-                )
-              } catch (e) {
-                if (attempt.row && e instanceof Error) {
-                  if (e.message === 'TIMEOUT') attempt.row.outcome = 'timeout'
-                  else if (e.message === 'UNCONFIRMED_ANSWER') attempt.row.outcome = 'unconfirmed'
+                    throw e
+                  } finally {
+                    claims.delete(key)
+                    cache.clear()
+                  }
                 }
-                throw e
-              } finally {
-                claims.delete(key)
-                cache.clear()
-              }
-            })
+              })
+            )
       } finally {
         if (attempt.row) {
           const row = attempt.row
           row.ms = Math.max(0, Date.now() - row.at)
           if (signal.aborted) row.outcome = 'cancelled'
           else if (preview) {
-            if (preview.plan.plannerRoute && !preview.plan.note) row.outcome = 'answered'
+            if (preview.plan.plannerRoute && !preview.plan.note) {
+              row.outcome = 'answered'
+              health.success(preview.plan.plannerRoute, row.ms)
+            } else if (received && planner) health.fail(preview.plan.plannerRoute || planner, 'invalid')
             preview.plan.traceId = row.id
             if (row.usage?.total) preview.plan.measuredTokens = row.usage.total
           }
@@ -755,12 +830,20 @@ export default function activate(orca: OrcaWorkerApi) {
       }
       // Only an actionable plan needs fresh writer routes before we return.
       // Ask and Enhance can display the reply while usage refreshes in the panel.
+      if (mode !== 'ask' && reading?.review.enabled) {
+        await safe()
+        await verifyMaterial(s.path, goal, context, p.plan.material, signal)
+      }
       if (attempted && needsWriter) {
         const latest = await getProviders(s, true)
         p = prepare({ ...params, providers: latest }, p.plan)
       }
       if (!matching && mode !== 'ask' && !p.plan.note && p.plan.plannerRoute) {
-        advice.set(key, { key: cacheKey, until: Date.now() + 5 * 60000, plan: p.plan })
+        advice.set(key, {
+          key: cacheKey(p.plan.plannerRoute),
+          until: Date.now() + 5 * 60000,
+          plan: p.plan
+        })
         if (advice.size > 8) advice.delete(advice.keys().next().value!)
       }
       if (signal.aborted) throw new Error('ABORTED')
@@ -819,6 +902,7 @@ export default function activate(orca: OrcaWorkerApi) {
       const b = await load(s)
       if (b.run && active(b.run.phase)) throw new Error('ALREADY_ACTIVE')
       if (x.history === true) {
+        availability.delete(fingerprint(s))
         advice.delete(fingerprint(s))
         recaps.delete(fingerprint(s))
         await journal.forget(fingerprint(s))
@@ -858,5 +942,6 @@ export function deactivate() {
   cache.clear()
   advice.clear()
   claims.clear()
+  availability.clear()
   editing.clear()
 }

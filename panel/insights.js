@@ -230,9 +230,52 @@ window.createGovernorInsights = function ({ t, esc, request, errorText, analyze,
         : '')
     )
   }
+  function attribution(x) {
+    if (x.recorded == null) return ''
+    const counts = [
+      [x.recorded, t('공급자 확인', 'reported')],
+      [x.assigned, t('배정만 확인', 'assigned only')],
+      [x.multi, t('여러 모델', 'mixed')],
+      [x.unknownModel, t('미확인', 'unknown')]
+    ]
+    return (
+      line(
+        t('모델 확인 근거', 'Model evidence'),
+        counts
+          .filter(([n]) => n)
+          .map(([n, v]) => v + ' ' + num(n))
+          .join(' · ')
+      ) +
+      (x.changed ? line(t('배정과 다른 모델', 'Different model reported'), num(x.changed)) : '') +
+      (x.effort
+        ? line(
+            t('공급자 확인 추론 수준', 'Provider-confirmed efforts'),
+            fraction(x.recordedEffort, x.calls)
+          )
+        : '')
+    )
+  }
+  function retries(x) {
+    if (!x.retry) return ''
+    return (
+      line(
+        t('재시도 토큰', 'Retry tokens'),
+        num(x.retryTokens) + ' · ' + covered(x.retryMeasured, x.retry)
+      ) +
+      line(t('재시도 소요 시간', 'Retry time'), time(x.retryDuration)) +
+      (x.retryPriced
+        ? line(
+            t('재시도 추정 비용', 'Retry estimate'),
+            usd(x.retryUsd) + ' · ' + covered(x.retryPriced, x.retry)
+          )
+        : '')
+    )
+  }
   function stats(x) {
     return (
       tokenLine(x) +
+      attribution(x) +
+      retries(x) +
       line(t('호출당 평균 토큰', 'Mean tokens per measured call'), num(x.averageTokens)) +
       line(t('소요 시간 중앙값', 'Median time'), time(x.medianMs)) +
       (x.launches
@@ -342,12 +385,32 @@ window.createGovernorInsights = function ({ t, esc, request, errorText, analyze,
     ]
     const info = [
       a.agent,
-      a.effort,
+      u.effort && !u.mixed ? u.effort : a.effort ? t('배정 ' + a.effort, 'assigned ' + a.effort) : '',
       a.account ? '#' + a.account : '',
       display(a.kind),
       t('난이도 ', 'Depth ') + a.depth
     ]
-    let usage = ''
+    const proof = u.mixed
+      ? t('여러 모델', 'Multiple models')
+      : u.model
+        ? t('공급자 확인', 'Reported by provider')
+        : a.model
+          ? t('배정만 확인', 'Assignment only')
+          : t('미확인', 'Unknown')
+    let usage = line(t('모델 확인 근거', 'Model evidence'), proof)
+    if (a.effort) usage += line(t('배정한 추론 수준', 'Assigned effort'), a.effort)
+    if (u.effort && !u.mixed) usage += line(t('실제 추론 수준', 'Reported effort'), u.effort)
+    const causes = {
+      health: t('전송 전 도우미 변경', 'Planner unavailable before send'),
+      limit: t('계정 한도', 'Account limit'),
+      retry: t('검사 실패', 'Failed check'),
+      refresh: t('가용 경로 변경', 'Availability changed'),
+      next: t('다음 단계에 맞춰 변경', 'Next step')
+    }
+    if (a.rerouted && Object.hasOwn(causes, a.rerouted))
+      usage +=
+        line(t('경로 변경 이유', 'Route changed'), causes[a.rerouted]) +
+        (a.prior ? line(t('이전 경로', 'Previous route'), a.prior) : '')
     for (const [key, name] of [
       ['input', t('입력', 'Input')],
       ['output', t('출력', 'Output')],
@@ -471,6 +534,18 @@ window.createGovernorInsights = function ({ t, esc, request, errorText, analyze,
             (g.calls > 1
               ? hint(covered(g.known, g.calls) + ' · ' + t('누적 ', 'Total ') + time(g.duration))
               : '') +
+            (g.calls > 1 && g.priced
+              ? line(
+                  t('합계 추정 비용', 'Total estimate'),
+                  usd(g.usd) + ' · ' + covered(g.priced, g.calls)
+                )
+              : '') +
+            (g.retry
+              ? details(
+                  t('합계에 포함된 재시도', 'Retries included in total') + ' · ' + num(g.retry),
+                  retries(g)
+                )
+              : '') +
             g.items.map(call).join('') +
             '</details>'
           )
@@ -503,6 +578,11 @@ window.createGovernorInsights = function ({ t, esc, request, errorText, analyze,
           '</small>' +
           line(name(w), measure(w)) +
           line(name(n), measure(n)) +
+          (w.assigned || n.assigned
+            ? hint(
+                t('배정 기록만 있는 호출이 포함됩니다.', 'Includes calls with assignment evidence only.')
+              )
+            : '') +
           '</div>'
         )
       })
@@ -520,8 +600,8 @@ window.createGovernorInsights = function ({ t, esc, request, errorText, analyze,
         )) +
       hint(
         t(
-          '자동 선택은 최근 90일의 유사 작업을 참고합니다. 고정한 모델과 계정 제한, 예비 사용량이 우선입니다.',
-          'Automatic routing considers similar work over 90 days. Pins, account rules and reserves take priority.'
+          '자동 선택은 최근 90일의 유사 작업을 참고하며 배정만 확인된 기록은 적게 반영합니다. 고정한 모델과 계정 제한, 예비 사용량이 우선입니다.',
+          'Routing considers 90 days of similar work and gives less weight to unconfirmed assignments. Pins, account rules and reserves take priority.'
         )
       ) +
       '<div class="ig-report"><strong>' +

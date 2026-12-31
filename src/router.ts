@@ -1,3 +1,6 @@
+import type { Availability } from './availability.ts'
+import { requestedWork, advancedChoice, forbidsDelegation, forbidsPersistent } from './intent.ts'
+import { standardEfforts, specialEffort, permitsEffort } from './types.ts'
 import { adjustment, roleFor } from './insights.ts'
 import type { Experience } from './insights.ts'
 import { object, list, str, safeId, safeModel, say } from './types.ts'
@@ -47,8 +50,18 @@ export function providersFrom(
             primary: m.isDefault === true,
             efforts: list(m.efforts)
               .map((e) => str(object(e).value || e, 20))
-              .filter((e) => /^(none|minimal|low|medium|high|xhigh|max)$/.test(e))
+              .filter(
+                (e) =>
+                  e === 'none' || standardEfforts.includes(e) || (id === 'codex' && specialEffort(e))
+              )
           }
+          if (
+            id === 'codex' &&
+            [m.defaultEffort, m.declaredDefaultEffort].some((e) =>
+              specialEffort(str(object(e).value || e, 24))
+            )
+          )
+            model.specialDefault = true
           if (id === 'antigravity' && limits.remaining !== null) {
             const group = /^gemini/i.test(model.id) ? 'gemini-' : '3p-'
             const buckets = list(q.buckets)
@@ -72,7 +85,7 @@ export function providersFrom(
       }
     })
 }
-const tiers = ['minimal', 'low', 'medium', 'high', 'xhigh', 'max']
+const tiers = standardEfforts
 function level(model: Model, target: number, requested: string): string {
   if (requested) return model.efforts.includes(requested) ? requested : ''
   const supported = model.efforts.filter((e) => tiers.indexOf(e) >= 0)
@@ -84,7 +97,8 @@ function level(model: Model, target: number, requested: string): string {
     )[0] || ''
   )
 }
-export function kindFor(text: string): Kind {
+export function kindFor(raw: string): Kind {
+  const text = requestedWork(raw)
   // "Fix a typo" and "오타를 고쳐줘" are copy edits, not debugging sessions.
   if (
     /오타|맞춤법|\b(?:typos?|misspelling|spelling)\b/i.test(text) &&
@@ -122,21 +136,30 @@ export function kindFor(text: string): Kind {
 }
 export function risky(s: string) {
   return /결제|환불|송금|권한|보안|인증|비밀번호|개인정보|삭제|운영\s*(환경|서버|배포)|외부\s*(공개|전송)|초기화|스키마|마이그레이션|데이터\s*이전|로그인|회원가입|배포|푸시|주문\s*취소|\b(payment|payroll|checkout|auth|authentication|login|oauth|pii|security|password|permissions?|secrets?|migrat\w*|delete|drop|remove all|reset|produ[c]tion|publish|deploy\w*|wipe|billing|transfer|push|refund)\b/i.test(
-    s
+    requestedWork(s)
   )
 }
 export function complexity(kind: Kind, goal: string, risk: boolean): number {
+  goal = requestedWork(goal)
   if (
     risk ||
     /동시성|아키텍처|근본 원인|메모리 누수|race condition|architectur|deadlock|concurrency/i.test(goal)
   )
     return 4
-  if (kind === 'debug' || goal.length > 500 || /리팩토링|refactor|다중|통합|across/i.test(goal)) return 3
+  if (
+    kind === 'debug' ||
+    goal.length > 500 ||
+    /리팩토링|refactor|다중|통합|across|병렬|여러\s*(?:모듈|패키지)|multiple (?:modules|packages)|monorepo/i.test(
+      goal
+    )
+  )
+    return 3
   if (kind === 'docs' || /오타|typo|색상만/i.test(goal)) return 1
   return 2
 }
 export type RouteInput = {
   goal: string
+  original?: string
   kind: Kind
   risk: boolean
   policy: Preferences
@@ -148,6 +171,8 @@ export type RouteInput = {
   retry?: Route
   avoid?: string
   sticky?: string
+  health?: Availability
+  affinity?: Route
 }
 export function routeFor(x: RouteInput): Route | null {
   const { lang, policy: p, kind } = x
@@ -172,16 +197,40 @@ export function routeFor(x: RouteInput): Route | null {
       x.retry ? prev + 1 : 0
     )
   )
-  for (const a of x.providers) {
+  // A generated step title can inform standard depth but cannot authorize
+  // delegation or long-running work. Rely on the original request.
+  const goal = x.original || x.goal
+  const advanced =
+    x.planning || x.retry || p.effort
+      ? ''
+      : advancedChoice(goal, p, complexity(kindFor(goal), goal, x.risk), x.risk)
+  if (
+    !permitsEffort(p, p.effort) ||
+    (p.effort === 'ultra' && forbidsDelegation(x.goal)) ||
+    (p.effort === 'persistent' && forbidsPersistent(x.goal))
+  )
+    return null
+  for (const candidate of x.providers) {
+    const a = x.health ? x.health.admit(candidate) : candidate
+    if (!a) continue
     if (p.blocked.includes(a.id) || (p.agent && p.agent !== a.id)) continue
     if (x.planning && (!supported(a.id) || !a.accounts?.length || !a.models.length)) continue
     // A provider without a catalog may only run its own defaults after an explicit review.
     const ms: Model[] = a.models.length ? a.models : [{ id: '', label: '', efforts: [], primary: false }]
-    for (const m of ms) {
+    const candidates = ms.flatMap((m) => {
+      const ordinary = { m, effort: level(m, target, p.effort) }
+      return a.id === 'codex' && advanced && m.efforts.includes(advanced)
+        ? [{ m, effort: advanced }, ordinary]
+        : [ordinary]
+    })
+    for (const { m, effort } of candidates) {
       if (p.model && p.model !== m.id) continue
       if (x.planning && /orchestrator/i.test(m.id)) continue
-      const effort = level(m, target, p.effort)
       if (p.effort && !effort) continue
+      if (!effort && (m.specialDefault || m.efforts.some(specialEffort) || (a.id === 'codex' && !m.id)))
+        continue
+      const special = specialEffort(effort)
+      if (special && (a.id !== 'codex' || x.planning || !permitsEffort(p, effort))) continue
       const learned = adjustment(
         x.experience || [],
         {
@@ -207,7 +256,7 @@ export function routeFor(x: RouteInput): Route | null {
         model: m,
         policy: p,
         metric: history,
-        depth: target,
+        depth: special ? 4 : target,
         avoid: x.avoid,
         sticky: x.sticky
       })
@@ -220,6 +269,8 @@ export function routeFor(x: RouteInput): Route | null {
         (!m.id || !account || (quota !== null && quota - account.reserve < account.estimate.cost))
       )
         continue
+      if (special && (!account || quota == null || quota - account.reserve < account.estimate.cost))
+        continue
       const n = m.id.toLowerCase()
       const light =
         /(?:^|[^a-z0-9])(?:mini|flash|haiku|luna|lite|nano|hydrogen|fast)(?:$|[^a-z0-9])/.test(n)
@@ -231,7 +282,18 @@ export function routeFor(x: RouteInput): Route | null {
         (a.primary ? 3 : 0) +
         (m.primary ? 5 : 0) +
         (m.id ? 3 : -22)
-      if (effort) score += 6 - 2 * Math.abs(tiers.indexOf(effort) - target)
+      const penalty = x.health?.penalty({ agent: a.id, model: m.id, account }) || 0
+      score -= penalty
+      if (
+        !x.retry &&
+        !penalty &&
+        x.affinity?.agent === a.id &&
+        x.affinity.model === m.id &&
+        x.affinity.account?.key === account?.key
+      )
+        score += 3
+      if (special) score += advanced === effort ? 22 : 6
+      else if (effort) score += 6 - 2 * Math.abs(tiers.indexOf(effort) - target)
       if (target <= 1) score += light ? 16 : strong ? -8 : 2
       else if (target >= 3) score += strong ? 14 : light ? -13 : 4
       else score += /sonnet|sol|carbon|codex/.test(n) ? 11 : light ? -2 : 1
@@ -274,6 +336,12 @@ export function routeFor(x: RouteInput): Route | null {
           remaining: quota,
           ...(account ? { account } : {}),
           reason: [
+            special
+              ? effort === 'ultra'
+                ? say(lang, 'Ultra · 자동 위임 허용', 'Ultra · delegation allowed')
+                : say(lang, 'Persistent · 장시간 실행 허용', 'Persistent · extended work allowed')
+              : '',
+            penalty >= 2 ? say(lang, '최근 장애·응답 속도 반영', 'Recent availability considered') : '',
             p.agent ? say(lang, '지정된 에이전트', 'Pinned agent') : why,
             quota === null
               ? say(lang, '잔여량 미확인', 'Quota unknown')
@@ -343,11 +411,15 @@ export function planningPolicy(p: Preferences): Preferences {
     agent: p.planner === 'auto' || p.planner === 'local' ? '' : p.planner,
     model: '',
     effort: '',
+    allowUltra: false,
+    allowPersistent: false,
     knownOnly: p.planner === 'auto' || !!p.pool || p.knownOnly
   }
 }
 export function plannerRoute(
-  x: Pick<RouteInput, 'goal' | 'lang' | 'providers' | 'policy' | 'stats' | 'experience'> & { mode: Mode }
+  x: Pick<RouteInput, 'goal' | 'lang' | 'providers' | 'policy' | 'stats' | 'experience' | 'health'> & {
+    mode: Mode
+  }
 ): Route | null {
   if (x.policy.planner === 'local') return null
   return routeFor({
@@ -368,6 +440,7 @@ export function canPlan(route: Route, providers: Provider[], policy: Preferences
   const model = provider?.models.find((m) => m.id === route.model)
   if (
     !account ||
+    specialEffort(route.effort) ||
     !provider ||
     !model ||
     policy.planner === 'local' ||

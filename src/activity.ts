@@ -1,5 +1,5 @@
 import { createHash } from 'node:crypto'
-import { active, object, safeId, safeModel, str } from './types.ts'
+import { active, object, safeId, safeModel, str, knownEffort } from './types.ts'
 import type { Kind, Mode, Route, Run } from './types.ts'
 import type { Usage } from './meter.ts'
 
@@ -31,6 +31,8 @@ export type Activity = {
   model: string
   effort: string
   account?: string
+  prior?: string
+  rerouted?: Route['rerouted']
   outcome: Outcome
   usage?: Usage
   feedback?: 1 | -1
@@ -108,6 +110,7 @@ export function who(route: Route) {
     model: route.model,
     effort: route.effort,
     depth: route.depth || 2,
+    ...(route.rerouted ? { rerouted: route.rerouted, prior: str(route.prior, 280) } : {}),
     ...(account && /^[0-9a-f]{24}$/.test(account) ? { account: account.slice(0, 4).toUpperCase() } : {})
   }
 }
@@ -137,7 +140,7 @@ export function readLedger(value: unknown): Ledger {
       (a.model && !safeModel(a.model)) ||
       !safeId(a.agent) ||
       typeof a.effort !== 'string' ||
-      !/^(?:none|minimal|low|medium|high|xhigh|max|)$/.test(a.effort)
+      (a.effort !== '' && a.effort !== 'none' && !knownEffort(a.effort))
     )
       return false
     seen.add(a.id)

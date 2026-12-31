@@ -25,7 +25,12 @@ const context = {
 }
 const providers = providersFrom(
   { agents: [{ id: 'codex', name: 'Codex' }] },
-  [{ agent: 'codex', models: [{ id: 'gpt-example', efforts: ['low', 'medium', 'high', 'xhigh'] }] }],
+  [
+    {
+      agent: 'codex',
+      models: [{ id: 'gpt-example', efforts: ['low', 'medium', 'high', 'xhigh', 'ultra', 'persistent'] }]
+    }
+  ],
   { rateLimits: { codex: { session: { usedPercent: 22 } } } }
 )
 const source = { id: 'abc', label: 'Sandbox', branch: 'main', path: 'none' }
@@ -60,7 +65,18 @@ const sample = {
   depth: 2,
   ms: 3500,
   outcome: 'answered',
-  usage: { source: 'provider', total: 3320, input: 3200, output: 120, read: 2200, usd: 0.012 }
+  rerouted: 'health',
+  prior: 'agent · <img src=x>',
+  usage: {
+    source: 'provider',
+    effort: 'medium',
+    model: 'gpt-example',
+    total: 3320,
+    input: 3200,
+    output: 120,
+    read: 2200,
+    usd: 0.012
+  }
 }
 const records = [
   sample,
@@ -349,6 +365,9 @@ assert.equal(last.insights.find, traceId)
 assert.ok($('.ig-goal').open)
 assert.match($('.ig-goal').textContent, /3,320/)
 assert.match($('.ig-goal').textContent, /2,200/)
+assert.match($('.ig-goal').textContent, /공급자 확인/)
+assert.match($('.ig-goal').textContent, /전송 전 도우미 변경/)
+assert.equal($('.ig-goal img'), null)
 assert.match($('.ig-goal').textContent, /0.0120/)
 await click('[data-ig="vote"][data-value="1"]')
 assert.equal(sample.feedback, 1)
@@ -519,6 +538,37 @@ const update = async (s, val) => {
   el.dispatchEvent(new dom.window.Event('change', { bubbles: true }))
   await wait()
 }
+const control = (k) => '[data-setting="' + k + '"]'
+const setting = (k) => $(control(k))
+const level = (k) => $('[data-setting="effort"] option[value="' + k + '"]')
+assert.equal(setting('allowUltra').checked, false)
+assert.equal(setting('allowPersistent').checked, false)
+assert.equal(setting('planCode').checked, false)
+assert.ok(!level('ultra') && !level('persistent'))
+await update(control('allowUltra'), true)
+assert.ok(level('ultra') && !level('persistent'))
+await update(control('allowPersistent'), true)
+assert.ok(level('ultra') && level('persistent'))
+await update(control('effort'), 'persistent')
+await update(control('allowUltra'), false)
+assert.ok(!level('ultra') && level('persistent'))
+assert.equal(store.get('prefs.abc').effort, 'persistent')
+const supported = providers[0].models[0].efforts
+providers[0].models[0].efforts = ['medium']
+await update(control('planCode'), true)
+assert.equal(setting('effort').value, 'persistent')
+assert.equal(store.get('prefs.abc').planCode, true)
+assert.match($('#settings').textContent, /Pinned effort unavailable/)
+assert.equal(setting('allowUltra').disabled, true)
+assert.equal(setting('allowPersistent').disabled, false)
+await update(control('allowPersistent'), false)
+assert.equal(store.get('prefs.abc').effort, '')
+providers[0].models[0].efforts = supported
+await update(control('planCode'), false)
+assert.equal(setting('askCode').checked, false)
+await update(control('model'), 'gpt-example')
+assert.ok(level('medium') && !level('persistent') && !level('ultra'))
+await update(control('model'), '')
 await click('[data-action="groups"]')
 assert.equal($('#composer').hidden, true)
 await click('[data-action="group-add"]')
@@ -581,6 +631,17 @@ const preview = await draft({
 })
 book.run = {
   id: 'run-123',
+  revisions: [
+    {
+      step: 1,
+      after: 1,
+      kind: 'repair',
+      reason: 'Local check failed',
+      focus: ['src/adjust.ts'],
+      checks: ['node --test'],
+      guidance: 'Verify <img src=x> safely'
+    }
+  ],
   preview,
   route: preview.tasks[0].route,
   index: 0,
@@ -596,11 +657,14 @@ book.run = {
 listener({ workspace: source.id })
 await new Promise((r) => setTimeout(r, 240))
 assert.ok($('#work').textContent.includes('src/a.ts'))
+assert.match($('#work').textContent, /Plan adjustments/)
+assert.equal($('#work img'), null)
 await click('[data-action="recover"]')
 assert.equal(last.recover.run, 'run-123')
 await click('[data-action="report"]')
 assert.match(last.report, /abc123/)
+assert.match(last.report, /Local check failed/)
 dom.window.close()
 console.log(
-  'OK · review scope, excerpts, project choice, privacy, XSS, planning, accounts, handoff, history, model insights, workspace scope, AI analysis and locales'
+  'OK · independent Ultra and Persistent controls, adjustment history, review scope, excerpts, project choice, privacy, XSS, planning, accounts, handoff, history, model insights, workspace scope, AI analysis and locales'
 )

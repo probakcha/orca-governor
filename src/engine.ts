@@ -2,6 +2,8 @@ import type { Experience } from './insights.ts'
 import { randomUUID } from 'node:crypto'
 import { active, object, list, str, say } from './types.ts'
 import type { Context, Preview, Book, Run, Phase, Evidence, Provider, Route, Source } from './types.ts'
+import { adjustPlan, changedRoute } from './adapt.ts'
+import { contradictions, forbidsDelegation, forbidsPersistent } from './intent.ts'
 import { parseResult, taskPrompt } from './planning.ts'
 import { routeFor, metricKey } from './router.ts'
 import { launchArgs, receipt, redact } from './local.ts'
@@ -92,6 +94,17 @@ export function matchSnapshot(c: Context, p: Preview) {
     c.dirtyStamp === p.context.dirtyStamp &&
     JSON.stringify(c.dirty) === JSON.stringify(p.context.dirty) &&
     (!c.incomplete || p.context.incomplete)
+  )
+}
+function validInstructions(p: Preview) {
+  const g = p.plan.goal
+  if (!Array.isArray(p.tasks) || !Array.isArray(p.plan.pieces) || !Array.isArray(p.plan.acceptance))
+    return false
+  if (p.plan.source !== 'local' && contradictions(g, p.plan, p.lang).length) return false
+  return !p.tasks.some(
+    (t) =>
+      (t.route?.effort === 'ultra' && forbidsDelegation(g)) ||
+      (t.route?.effort === 'persistent' && forbidsPersistent(g))
   )
 }
 function available(r: Route, catalog: Provider[], p: Preview) {
@@ -244,6 +257,7 @@ export async function start(port: Port, s: Source, b: Book, key: string, reviewe
   if (!reviewed && (p.mode !== 'auto' || p.reviews.length)) throw new Error('REVIEW_REQUIRED')
   if (active(b.run?.phase || 'stopped')) throw new Error('ALREADY_ACTIVE')
   await port.verifyPolicy?.(s, p)
+  if (!validInstructions(p)) throw Error('PLAN_BLOCKED')
   const [ctx, catalog] = await Promise.all([port.context(s, p.plan.goal), port.providers(s)])
   if (ctx.concurrent || conflict(ctx, p)) throw new Error('BUSY')
   if (!matchSnapshot(ctx, p)) throw new Error('CHANGED')
@@ -403,8 +417,10 @@ function reroute(
 ) {
   const route = routeFor({
     experience: port.experience,
+    original: p.plan.goal,
     goal: p.plan.goal + ' ' + step.title,
-    kind: step.kind,
+    kind: retry && !limited ? 'debug' : step.kind,
+    affinity: !retry ? previous : undefined,
     policy: p.policy,
     providers: catalog,
     lang: p.lang,
@@ -422,7 +438,10 @@ function reroute(
     (route.account && route.remaining - route.account.reserve < route.account.estimate.cost)
   )
     return null
-  return route
+  const earlier = previous || step.route
+  return earlier
+    ? changedRoute(route, earlier, !previous ? 'refresh' : limited ? 'limit' : retry ? 'retry' : 'next')
+    : route
 }
 async function finishStep(port: Port, s: Source, b: Book, r: Run, answer: string) {
   const p = r.preview,
@@ -561,11 +580,16 @@ async function finishStep(port: Port, s: Source, b: Book, r: Run, answer: string
   if (!good && !limit) {
     // Do not retry unclear outcomes, setup failures, unverified text or a repeated error.
     const failed = evidence.find((e) => !e.ok)
-    const key = (failed?.info || report.claims.join('|') || summary)
-      .replace(/\d+/g, '#')
-      .toLowerCase()
-      .trim()
-      .slice(0, 240)
+    if (!failed) {
+      note(
+        r,
+        'review',
+        '실패를 재현한 로컬 검사 결과가 없어 재시도하지 않았어요.',
+        'No local check reproduced the failure. No automatic retry.'
+      )
+      return
+    }
+    const key = (failed.info || failed.name).replace(/\d+/g, '#').toLowerCase().trim().slice(0, 240)
     if (
       !key ||
       r.signatures.includes(key) ||
@@ -599,6 +623,7 @@ async function finishStep(port: Port, s: Source, b: Book, r: Run, answer: string
   }
   // Commit evidence and the still-unsent step before any new selection. The
   // dispatch write-ahead record clears this marker before invoking the CLI.
+  adjustPlan(r, ctx, good, limit)
   r.recovery = 'checkpoint'
   await port.save(s, b)
   const next = good ? p.tasks[r.index + 1] : step
@@ -728,6 +753,7 @@ export async function recover(port: Port, s: Source, b: Book, id: string) {
   )
     throw Error('STALE_PLAN')
   const p = r.preview
+  if (!validInstructions(p)) throw Error('PLAN_BLOCKED')
   await port.verifyPolicy?.(s, p)
   if (r.recovery === 'session') {
     if (!/^orca_session_id:[\w.-]{6,180}$/.test(r.session)) throw Error('STALE_PLAN')

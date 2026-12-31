@@ -45,7 +45,10 @@ const defaults = {
   knownOnly: false,
   verifyFirst: false,
   autoCheck: false,
-  askCode: true
+  askCode: true,
+  planCode: false,
+  allowUltra: false,
+  allowPersistent: false
 }
 let policy = { ...defaults },
   snapshot = null,
@@ -210,7 +213,7 @@ function updateControls() {
   $('reload').disabled = busy || !!groupEdit
   $('settings')
     .querySelectorAll('select,input')
-    .forEach((a) => (a.disabled = busy || active()))
+    .forEach((a) => (a.disabled = busy || active() || a.hasAttribute('data-unavailable')))
   $('work')
     .querySelectorAll('button:not([data-action="stop"])')
     .forEach((a) => (a.disabled = busy || !!groupEdit))
@@ -282,6 +285,8 @@ function renderBase() {
               'Plans in the background. Review before running.'
             )
           : t('계획부터 실행과 검증까지 맡기세요.', 'Plan, run and verify the work.'))
+  if (mode !== 'ask' && policy.planCode && policy.planner !== 'local')
+    $('hint').textContent += t(' · 코드 일부 포함', ' · Includes excerpts')
   const w = snapshot?.workspace
   $('workspace').innerHTML =
     `<svg class="glyph" viewBox="0 0 24 24"><path d="M3 6a2 2 0 0 1 2-2h5l2.5 3H19a2 2 0 0 1 2 2v9a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2Z"/></svg><span class="clip">${esc(w ? w.label + (snapshot.context.root ? '  /  ' + snapshot.context.root : '') + (w.branch ? '  /  ' + w.branch : '') : t('작업 공간', 'Workspace'))}</span>`
@@ -298,8 +303,8 @@ function renderBase() {
       '</p>' +
       '<p>' +
       t(
-        'Orca 계정과 연결된 도구에 목표, 프로젝트 정보와 파일 이름을 보냅니다. 질문할 때는 설정에서 허용한 코드 발췌도 포함됩니다. 비밀값은 제외하세요.',
-        'The tool linked to your Orca account receives your goal, project details, file names and enabled Ask excerpts. Omit secrets.'
+        'Orca 계정과 연결된 도구에 목표, 프로젝트 정보와 파일 이름을 보냅니다. 질문과 계획은 각각 허용한 경우에만 파일 일부를 보냅니다. 비밀값은 제외하세요.',
+        'The tool linked to your Orca account receives your goal, project details, file names and excerpts enabled separately for Ask and planning. Omit secrets.'
       ) +
       '</p>' +
       '<p class="muted note">' +
@@ -339,7 +344,85 @@ function renderSettings() {
   const automatic = ['', t('자동', 'Auto')]
   const provider = snapshot.providers.find((a) => a.id === policy.agent)
   const model = provider?.models.find((m) => m.id === policy.model)
-  const levels = model?.efforts?.filter((e) => e !== 'none') || []
+  const special = ['ultra', 'persistent']
+  const allowed = (e) =>
+    e === 'ultra' ? policy.allowUltra : e === 'persistent' ? policy.allowPersistent : true
+  const optionsFor = (id) =>
+    snapshot.providers
+      .filter(
+        (a) =>
+          a.id === 'codex' && (!policy.agent || policy.agent === a.id) && !policy.blocked.includes(a.id)
+      )
+      .flatMap((a) => a.models)
+      .filter((m) => (!policy.model || policy.model === m.id) && m.efforts?.includes(id))
+  const extended = special.filter((e) => allowed(e) && optionsFor(e).length)
+  const levels = [
+    ...new Set([
+      ...(model?.efforts || []).filter((e) => e !== 'none' && !special.includes(e)),
+      ...extended
+    ])
+  ]
+  const missing = policy.effort && !levels.includes(policy.effort)
+  const named = (e) => (e === 'ultra' ? 'Ultra' : e === 'persistent' ? 'Persistent' : e)
+  const extra = (id, field, label) => {
+    const eligible = optionsFor(id).length
+    const locked = !eligible && !policy[field]
+    return (
+      '<label class="line extended-choice"><input type="checkbox" data-setting="' +
+      field +
+      '" ' +
+      (policy[field] ? 'checked ' : '') +
+      (locked ? 'disabled data-unavailable ' : '') +
+      '><span><b>' +
+      named(id) +
+      '</b> · ' +
+      esc(label) +
+      (eligible
+        ? ''
+        : '<small>' +
+          t('현재 선택에서 지원 모델 없음', 'No supported model in this selection') +
+          '</small>') +
+      '</span></label>'
+    )
+  }
+  const advanced = extended.length > 0 || special.includes(policy.effort)
+  const effortControl =
+    (levels.length || missing
+      ? sel(
+          'effort',
+          t('추론 수준', 'Reasoning effort'),
+          [
+            automatic,
+            ...levels.map((m) => [m, named(m)]),
+            ...(missing
+              ? [[policy.effort, named(policy.effort) + t(' · 사용 불가', ' · unavailable')]]
+              : [])
+          ],
+          true
+        )
+      : '') +
+    (missing
+      ? '<p class="bad note">' +
+        t(
+          '고정한 추론 수준을 지원하지 않습니다. 모델을 바꾸거나 자동을 선택하세요.',
+          'Pinned effort unavailable. Change model or select Auto.'
+        ) +
+        '</p>'
+      : '')
+  const routingOptions =
+    '<fieldset class="extended"><legend>' +
+    t('Codex 실행 옵션', 'Codex execution') +
+    '</legend>' +
+    extra('ultra', 'allowUltra', t('여러 에이전트에 작업 위임', 'Delegate to other agents')) +
+    extra('persistent', 'allowPersistent', t('장시간 작업 지속', 'Keep working on longer tasks')) +
+    '<p class="muted note">' +
+    t(
+      '각각 자동 선택을 허용합니다. 추론 수준에서 하나로 고정할 수 있습니다. 사용량이 늘 수 있어요.',
+      'Allow either for automatic routing or pin one under reasoning effort. Usage can increase.'
+    ) +
+    '</p>' +
+    (advanced ? effortControl : '') +
+    '</fieldset>'
   const fields = [
     sel('strategy', t('우선순위', 'Preference'), [
       ['economy', t('절약', 'Economy')],
@@ -378,14 +461,7 @@ function renderSettings() {
           true
         )
       : '',
-    levels.length
-      ? sel(
-          'effort',
-          t('추론 수준', 'Reasoning effort'),
-          [automatic, ...levels.map((m) => [m, m])],
-          true
-        )
-      : ''
+    !advanced ? effortControl : ''
   ].join('')
   const pick = snapshot.providers
     .map(
@@ -430,10 +506,22 @@ function renderSettings() {
     '>' +
     t('질문할 때 관련 코드와 문서 일부 포함', 'Include relevant code and documents in Ask') +
     '</label>' +
+    '<label class="line space"><input type="checkbox" data-setting="planCode" ' +
+    (policy.planCode ? 'checked' : '') +
+    '>' +
+    t('프롬프트 향상과 계획에도 코드 일부 보내기', 'Share excerpts for Enhance and planning') +
+    '</label>' +
+    '<p class="muted note">' +
+    t(
+      '켜면 자동 실행을 포함해 계획 도우미에 관련 파일 최대 7개의 일부를 보냅니다.',
+      'Sends excerpts from up to 7 relevant files, including in Auto.'
+    ) +
+    '</p>' +
     testOptions +
     fold(
       t('모델·한도·검증 설정', 'Models, limits & verification'),
-      '<div class="fields">' +
+      routingOptions +
+        '<div class="fields">' +
         fields +
         '</div>' +
         verify +
@@ -960,7 +1048,9 @@ function drawRoute(r, background = false) {
     : ''
   const detail = [
     background ? t('백그라운드', 'Background') : '',
+    r.rerouted === 'health' ? t('전송 전 도우미 변경', 'Planner changed before send') : '',
     r.reason,
+    r.prior ? t('이전 경로 ', 'Previous route ') + r.prior : '',
     a?.change ? t('선택 계정으로 전환', 'Account switch') : '',
     forecast
   ]
@@ -993,11 +1083,39 @@ function usageLink(p) {
         '</button>'
     : ''
 }
+function projectNotes(p) {
+  const m = p.plan.material
+  if (!m?.sources.length) return []
+  const roles = {
+    rule: t('지침', 'Guide'),
+    source: t('구현', 'Source'),
+    test: t('검사', 'Test'),
+    change: t('변경 파일', 'Changed')
+  }
+  return m.sources.map((f) => roles[f.purpose] + ' · ' + f.path + ':' + f.start + '–' + f.end)
+}
+function revisionNotes(run) {
+  return (run?.revisions || []).map((v) =>
+    [
+      t(v.step + '단계', 'Step ' + v.step) + ' · ' + v.reason,
+      v.guidance,
+      [...v.focus, ...v.checks].join(' · ')
+    ]
+      .filter(Boolean)
+      .join('\n')
+  )
+}
 function plannerDetails(p) {
   const r = p.plan.plannerRoute
   if (!r) return usageLink(p)
   const title = [t('계획 도우미', 'Planner'), r.name, r.model, r.effort].filter(Boolean).join(' · ')
-  return fold(title, drawRoute(r, p.plan.background)) + usageLink(p)
+  const notes = projectNotes(p)
+  const meta = notes.length
+    ? '<h3>' + t('참고한 코드와 문서', 'Referenced excerpts') + '</h3>' + items(notes)
+    : p.plan.material
+      ? '<p class="muted note">' + t('파일 본문 제외', 'No file contents included') + '</p>'
+      : ''
+  return fold(title, drawRoute(r, p.plan.background) + meta) + usageLink(p)
 }
 function tasks(p, done = 0) {
   return p.tasks
@@ -1076,6 +1194,13 @@ function renderRun(r) {
             : '')
       )
     : ''
+  const adjustments = revisionNotes(r)
+  const revised = adjustments.length
+    ? fold(
+        t('계획 조정', 'Plan adjustments') + ' · ' + adjustments.length,
+        adjustments.map((v) => '<p class="pre note">' + esc(v) + '</p>').join('')
+      )
+    : ''
   const evidence = r.results
     .map(
       (v) =>
@@ -1087,7 +1212,7 @@ function renderRun(r) {
  <div class="runmeter">${meter((n / p.tasks.length) * 100)}</div>
  <h3>${r.index + 1} / ${p.tasks.length} · ${esc(p.tasks[r.index].title)}</h3>${drawRoute(r.route)}
  <p class="note">${esc(r.status)}</p>
- ${evidence ? fold(t('결과와 검증', 'Evidence'), evidence, !active() && !canResume) : ''}${checkpoint}${fold(t('단계와 완료 조건', 'Steps & acceptance'), plannerDetails(p) + tasks(p, n) + items(p.plan.acceptance))}
+ ${revised}${evidence ? fold(t('결과와 검증', 'Evidence'), evidence, !active() && !canResume) : ''}${checkpoint}${fold(t('단계와 완료 조건', 'Steps & acceptance'), plannerDetails(p) + tasks(p, n) + items(p.plan.acceptance))}
  ${fold(t('실행 기록', 'Activity'), log + `<small>${esc(r.session || r.handle)}</small>`)}
  <div class="line wrap end section">${button('report', t('보고서 저장', 'Save report'), 'bare')}
  ${active() ? button('stop', t('후속 실행 중단', 'Stop queue'), 'danger') : (r.session ? button('answer', t('응답 확인', 'Read reply')) : '') + button('again', t('목표 불러오기', 'Reuse goal'), 'bare') + resume}</div>
@@ -1408,6 +1533,8 @@ async function exportFile(r) {
             .join(' · ')
         ]
       : []),
+    ...projectNotes(p),
+    ...(p.plan.corrections || []),
     '## ' + t('요구사항', 'Brief'),
     p.plan.brief,
     ...p.tasks
@@ -1430,6 +1557,7 @@ async function exportFile(r) {
   ]
   if (r)
     parts.push(
+      ...(r.revisions?.length ? ['## ' + t('계획 조정', 'Plan adjustments'), ...revisionNotes(r)] : []),
       '## ' + t('실행 기록', 'Evidence'),
       r.phase,
       r.status,
@@ -1445,6 +1573,7 @@ async function exportFile(r) {
       ...r.results.map((v) =>
         [
           v.number + '. ' + v.summary,
+          [v.route.name, v.route.model, v.route.effort, v.route.reason].filter(Boolean).join(' · '),
           ...v.claims,
           ...(v.decisions || []),
           v.next || '',
@@ -1634,11 +1763,14 @@ $('settings').onchange = (e) =>
           : field.type === 'number'
             ? Math.max(+field.min, Math.min(+field.max, Math.round(+field.value)))
             : field.value
-    if (k === 'agent') {
-      policy.model = ''
+    if (k === 'agent') policy.model = ''
+    if (['agent', 'model'].includes(k) && !['ultra', 'persistent'].includes(policy.effort))
       policy.effort = ''
-    }
-    if (k === 'model') policy.effort = ''
+    if (
+      (k === 'allowUltra' && !policy.allowUltra && policy.effort === 'ultra') ||
+      (k === 'allowPersistent' && !policy.allowPersistent && policy.effort === 'persistent')
+    )
+      policy.effort = ''
     if (k === 'check' || k === 'autoCheck') policy.verifyFirst = false
     if (provider)
       policy.blocked = field.checked

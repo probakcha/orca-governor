@@ -3,11 +3,12 @@ import { fileURLToPath } from 'node:url'
 import { cli, contextFor } from './local.ts'
 import { governorQuestion, governorVersion, manifest, projectFile, terms } from './project.ts'
 import { checkNames, list, object, say, str } from './types.ts'
-import type { Context, Lang, Source } from './types.ts'
+import type { Context, Lang, Source, Material } from './types.ts'
 
 type Excerpt = { path: string; start: number; end: number; text: string }
 type Health = { version: string; status: string; restarts: number; consent: boolean }
 export type Review = {
+  material?: Material
   files: Excerpt[]
   origin: 'workspace' | 'plugin' | 'unavailable'
   health?: Health
@@ -165,8 +166,14 @@ function relatedSymbols(text: string) {
 
 // Code stays in this request. Preview, storage, cache, account data and logs
 // contain neither the excerpt text nor the absolute path it came from.
-export async function excerpts(base: string, goal: string, c: Context, signal?: AbortSignal) {
-  if (c.choices?.length || !relevant(goal, c)) return []
+export async function excerpts(
+  base: string,
+  goal: string,
+  c: Context,
+  signal?: AbortSignal,
+  planning = false
+) {
+  if (c.choices?.length || (!planning && !relevant(goal, c))) return []
   const words = terms(goal)
   const paths = [...new Set([...c.hints, ...c.paths])].slice(0, 38)
   const found = []
@@ -213,6 +220,17 @@ export async function excerpts(base: string, goal: string, c: Context, signal?: 
         hit.relevance += 70
       }
     }
+  }
+  if (planning) {
+    const test = found.find((f) => testFile.test(f.snippet.path))
+    const rule = found.find(
+      (f) =>
+        c.hints.includes(f.snippet.path) &&
+        /(?:^|\/)(?:AGENTS|CLAUDE|CONTRIBUTING|GEMINI)\.md$/i.test(f.snippet.path)
+    )
+    if (test) test.relevance += 200
+    if (rule) rule.relevance += 250
+    for (const hit of found) if (c.dirty.includes(hit.snippet.path)) hit.relevance += 90
   }
   found.sort((a, b) => b.relevance - a.relevance)
   const files: Excerpt[] = []
