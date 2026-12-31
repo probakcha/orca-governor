@@ -14,7 +14,7 @@ import { accountsFor, blankGroups, normalizeGroups, groupKey, roster } from './a
 import { canRun, chooseAccount, estimate, observe, rememberCost } from './allocation.ts'
 import { LaunchGate, checkPolicy, hostBusy } from './gate.ts'
 import type { GatePort } from './gate.ts'
-import { routeFor, providersFrom, decideHelper } from './router.ts'
+import { routeFor, providersFrom, plannerRoute, planningPolicy, canPlan } from './router.ts'
 import { preferences } from './types.ts'
 import type { Pool, Metric, Allocation, Provider } from './types.ts'
 
@@ -161,7 +161,25 @@ test('project pools never expand by accident or permit an unbound planner', () =
   for (const members of [[], ['id-one'], [one, one], ['__proto__']]) {
     assert.throws(() => normalizeGroups({ ...cfg, pools: [{ ...approved, members }] }), /INVALID_POOL/)
   }
-  assert.equal(decideHelper(policy(approved), [provider()], ['codex']), '')
+  const pick = (pool: Pool, p = provider(7, 90)) =>
+    plannerRoute({
+      policy: policy(pool),
+      providers: [p],
+      mode: 'ask',
+      lang: 'ko',
+      stats: [],
+      goal: '기능 검토'
+    })
+  const selected = pick(approved)!
+  assert.equal(selected.account?.key, two)
+  assert.equal(selected.account?.change, true)
+  assert.equal(canPlan(selected, [provider(7, 90)], policy(approved)), false)
+  assert.equal(canPlan(selected, [provider(7, 90, 'id-two')], policy(approved)), true)
+  assert.equal(canPlan(selected, [provider(7, 11, 'id-two')], policy(approved)), false)
+  assert.equal(pick({ ...approved, members: [one] }), null)
+  assert.equal(pick({ ...approved, switching: false }), null)
+  assert.equal(pick(approved, { ...provider(7, 90), unavailableForSwitch: true }), null)
+  assert.equal(pick({ ...approved, floors: { [two]: 89 } }), null)
   assert.throws(() => checkPolicy(policy(approved), blankGroups()), /GROUP_CHANGED/)
   assert.throws(() => checkPolicy({ ...policy(approved), groupRevision: 'r0' }, cfg), /GROUP_CHANGED/)
   checkPolicy({ ...policy(approved), groupRevision: 'r1' }, cfg)
@@ -268,6 +286,66 @@ function host() {
   ) => gate.withRoute(port, r, p, send)
   return { run, port, r, p, args, cfg, swaps: () => swaps, sent: () => sent, recorded: () => recorded }
 }
+test('a group-bound planning turn uses the execution gate and rechecks the selected member after a switch', async () => {
+  for (const blocked of [false, true]) {
+    const x = host()
+    const policy = { ...x.p, agent: 'claude', model: 'other', effort: 'low' }
+    const route = plannerRoute({
+      goal: 'Review a draft',
+      mode: 'plan',
+      lang: 'en',
+      policy,
+      stats: [],
+      providers: [provider(7, 90)]
+    })!
+    assert.equal(route.account?.key, two)
+    if (blocked) x.port.providerBusy = () => true
+    let confirmed = 0
+    const run = () =>
+      new LaunchGate().withRoute(x.port, route, planningPolicy(policy), async () => {
+        assert.ok(canPlan(route, await x.port.refresh(), policy))
+        confirmed++
+      })
+    if (blocked) await assert.rejects(run(), /PROVIDER_BUSY/)
+    else await run()
+    assert.equal(x.swaps(), blocked ? 0 : 1)
+    assert.equal(confirmed, blocked ? 0 : 1)
+  }
+})
+test('an Antigravity chat cannot charge a different restored login or use signed-out model buckets', () => {
+  for (const flags of [
+    { chatAgySignedOut: true },
+    { restoresSelectionAtLaunch: true, selectedAccountId: 'other' }
+  ]) {
+    const p = providersFrom(
+      { agents: [{ id: 'antigravity' }] },
+      [{ agent: 'antigravity', models: [{ id: 'gemini-4-neon' }] }],
+      {
+        antigravity: { ...state(), ...flags },
+        rateLimits: {
+          antigravity: {
+            updatedAt: now,
+            session: { usedPercent: 5 },
+            buckets: [{ id: 'gemini-5h', usedPercent: 5 }]
+          }
+        }
+      },
+      now
+    )
+    assert.equal(p[0].accounts![0].unavailable, true)
+    assert.equal(
+      plannerRoute({
+        goal: 'Consider this',
+        mode: 'plan',
+        lang: 'en',
+        policy: preferences({ planner: 'antigravity' }),
+        providers: p,
+        stats: []
+      }),
+      null
+    )
+  }
+})
 test('switch only at launch, using the exact local id and verifying before sending', async () => {
   const x = host()
   await x.run()
@@ -376,8 +454,7 @@ test('a confirmed limit hands off once within the approved pool through a verifi
       lang: 'en',
       policy: p,
       source,
-      mode: 'auto',
-      planners: []
+      mode: 'auto'
     },
     localPlan(goal, ctx, 'en')
   )

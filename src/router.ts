@@ -1,8 +1,18 @@
 import { object, list, str, safeId, safeModel, say } from './types.ts'
-import type { Kind, Provider, Route, Model, Preferences, Metric, Lang, RecordValue } from './types.ts'
+import type {
+  Kind,
+  Provider,
+  Route,
+  Model,
+  Preferences,
+  Metric,
+  Lang,
+  Mode,
+  RecordValue
+} from './types.ts'
 
 import { accountsFor, signedOut, supported, windowsOf } from './accounts.ts'
-import { chooseAccount } from './allocation.ts'
+import { canRun, chooseAccount } from './allocation.ts'
 function allowance(q: RecordValue, now: number) {
   const w = windowsOf(q, now)[0]
   return { remaining: w?.left ?? null, reset: w?.reset ?? null }
@@ -73,6 +83,12 @@ function level(model: Model, target: number, requested: string): string {
   )
 }
 export function kindFor(text: string): Kind {
+  // "Fix a typo" and "오타를 고쳐줘" are copy edits, not debugging sessions.
+  if (
+    /오타|맞춤법|\b(?:typos?|misspelling|spelling)\b/i.test(text) &&
+    !/오류|버그|실패|\b(?:crash|bug|error|fails?)\b/i.test(text)
+  )
+    return 'docs'
   if (
     /오류|오작동|복구|버그|실패|재현|고쳐|성능|최적화|\b(debug|bug|perf|performance|regression|fix|crash|fails?|optimi[sz]\w*)\b/i.test(
       text
@@ -125,6 +141,7 @@ export type RouteInput = {
   lang: Lang
   providers: Provider[]
   stats: Metric[]
+  planning?: Mode
   retry?: Route
   avoid?: string
   sticky?: string
@@ -132,7 +149,17 @@ export type RouteInput = {
 export function routeFor(x: RouteInput): Route | null {
   const { lang, policy: p, kind } = x
   const choices: { score: number; route: Route }[] = []
-  const raw = complexity(kind, x.goal, x.risk)
+  let raw = complexity(kind, x.goal, x.risk)
+  if (x.planning && raw === 2) {
+    if (/코드\s*(검토|리뷰)|개선.{0,10}보완|설계|code review|trade.?offs?|system design/i.test(x.goal))
+      raw = 3
+    else if (
+      x.planning === 'ask' &&
+      x.goal.length < 120 &&
+      /뜻|무슨 의미|한 줄|요약|what is|summari[sz]e/i.test(x.goal)
+    )
+      raw = 1
+  }
   const prev = tiers.indexOf(x.retry?.effort || '')
   const target = Math.min(
     4,
@@ -144,10 +171,12 @@ export function routeFor(x: RouteInput): Route | null {
   )
   for (const a of x.providers) {
     if (p.blocked.includes(a.id) || (p.agent && p.agent !== a.id)) continue
+    if (x.planning && (!supported(a.id) || !a.accounts?.length || !a.models.length)) continue
     // A provider without a catalog may only run its own defaults after an explicit review.
     const ms: Model[] = a.models.length ? a.models : [{ id: '', label: '', efforts: [], primary: false }]
     for (const m of ms) {
       if (p.model && p.model !== m.id) continue
+      if (x.planning && /orchestrator/i.test(m.id)) continue
       const effort = level(m, target, p.effort)
       if (p.effort && !effort) continue
       const history = x.stats.find((s) => s.key === metricKey(kind, a.id, m.id, effort))
@@ -162,8 +191,16 @@ export function routeFor(x: RouteInput): Route | null {
       })
       if (!decision) continue
       const { left: quota, account, pressure } = decision
+      // A planning request is billed immediately, before a user can review the
+      // estimate. Never admit a speculative default or spend into the reserve.
+      if (
+        x.planning &&
+        (!m.id || !account || (quota !== null && quota - account.reserve < account.estimate.cost))
+      )
+        continue
       const n = m.id.toLowerCase()
-      const light = /mini|flash|haiku|luna|lite|nano|hydrogen|fast/.test(n)
+      const light =
+        /(?:^|[^a-z0-9])(?:mini|flash|haiku|luna|lite|nano|hydrogen|fast)(?:$|[^a-z0-9])/.test(n)
       const strong = /opus|astra|pro\b|gpt-\d+(\.\d+)?$|neon|o[134]\b/.test(n)
       let score =
         -pressure -
@@ -178,6 +215,7 @@ export function routeFor(x: RouteInput): Route | null {
       else score += /sonnet|sol|carbon|codex/.test(n) ? 11 : light ? -2 : 1
       if (kind === 'design' && /gemini|terra/.test(n)) score += 7
       if (kind === 'debug' && a.id === 'codex') score += 4
+      if (x.planning && kind === 'docs' && a.id === 'claude') score += 4
       if (n.includes('orchestrator')) score -= 12
       if (quota !== null && quota <= 20) score -= 12
       if (x.retry && x.retry.agent === a.id && x.retry.model === m.id && x.retry.effort === effort)
@@ -199,7 +237,9 @@ export function routeFor(x: RouteInput): Route | null {
             ? say(lang, '작은 작업에 맞춘 가벼운 추론', 'Light reasoning for a small task')
             : target >= 3
               ? say(lang, '복잡한 변경과 진단', 'Complex change or diagnosis')
-              : say(lang, '구현 범위와 사용량의 균형', 'Balanced implementation depth')
+              : x.planning
+                ? say(lang, '요청 난이도와 사용량의 균형', 'Balanced depth and quota')
+                : say(lang, '구현 범위와 사용량의 균형', 'Balanced implementation depth')
       choices.push({
         score,
         route: {
@@ -233,27 +273,52 @@ export function routeFor(x: RouteInput): Route | null {
 export function metricKey(kind: Kind, agent: string, model: string, effort: string) {
   return [kind, agent, model, effort].join('|')
 }
-export function decideHelper(p: Preferences, providers: Provider[], available: string[]): string {
-  // System CLI logins cannot be bound to a project pool.
-  if (p.planner === 'local' || p.pool) return ''
-  const rank = ['codex', 'claude', 'antigravity']
-  if (p.planner !== 'auto') rank.splice(0, rank.length, p.planner)
+
+// Execution pins belong to the writer. The planner can be pinned independently,
+// but must respect the same opt-outs, project group, policy and account floors.
+export function planningPolicy(p: Preferences): Preferences {
+  return {
+    ...p,
+    agent: p.planner === 'auto' || p.planner === 'local' ? '' : p.planner,
+    model: '',
+    effort: '',
+    knownOnly: p.planner === 'auto' || !!p.pool || p.knownOnly
+  }
+}
+export function plannerRoute(
+  x: Pick<RouteInput, 'goal' | 'lang' | 'providers' | 'policy' | 'stats'> & { mode: Mode }
+): Route | null {
+  if (x.policy.planner === 'local') return null
+  return routeFor({
+    ...x,
+    kind: kindFor(x.goal),
+    risk: risky(x.goal),
+    policy: planningPolicy(x.policy),
+    planning: x.mode
+  })
+}
+
+// Check the originally chosen route, including this task's forecast, against
+// the live login. Re-ranking here could silently change the intended recipient.
+export function canPlan(route: Route, providers: Provider[], policy: Preferences) {
+  const p = planningPolicy(policy)
+  const account = route.account
+  const provider = providers.find((v) => v.id === route.agent)
+  const model = provider?.models.find((m) => m.id === route.model)
+  if (
+    !account ||
+    !provider ||
+    !model ||
+    policy.planner === 'local' ||
+    !supported(route.agent) ||
+    !canRun(route, providers, p, true)
+  )
+    return false
+  const current = chooseAccount({ provider, model, policy: p, depth: 1, only: account.key })
   return (
-    rank
-      .filter((id) => {
-        const agent = providers.find((a) => a.id === id)
-        return (
-          available.includes(id) &&
-          !!agent &&
-          !agent.unavailable &&
-          !p.blocked.includes(id) &&
-          (agent.remaining === null ? !p.knownOnly && p.planner === id : agent.remaining > p.reserve)
-        )
-      })
-      .sort(
-        (l, r) =>
-          (providers.find((a) => a.id === r)?.remaining || 0) -
-          (providers.find((a) => a.id === l)?.remaining || 0)
-      )[0] || ''
+    !!current?.account &&
+    (current.left === null
+      ? !p.knownOnly && route.remaining === null
+      : current.left - current.account.reserve >= account.estimate.cost)
   )
 }

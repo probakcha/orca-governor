@@ -61,7 +61,6 @@ function setup(options: { two?: boolean; limit?: number; review?: boolean; risk?
       lang: 'en',
       policy,
       mode: 'auto',
-      planners: [],
       providers: agents,
       stats: [],
       goal
@@ -528,7 +527,6 @@ test('one-time project test consent chooses the correct suite without future pro
       policy: preferences({ autoCheck: true }),
       providers: x.agents,
       context: { ...x.c, checks: ['diff', 'node', 'orca', 'npm'] },
-      planners: [],
       stats: []
     },
     x.p.plan

@@ -40,6 +40,7 @@ providers[0].accounts = [active, second].map((key, i) => ({
 }))
 let groups = normalizeGroups(null),
   listener = () => {},
+  planning = () => {},
   last = {}
 const store = new Map()
 const outbound = []
@@ -50,7 +51,7 @@ const request = async (name, data) => {
     case 'overview':
       return {
         ok: true,
-        data: { book, workspace: source, context, providers, groups, planners: ['codex'] }
+        data: { book, workspace: source, context, providers, groups }
       }
     case 'setGroups': {
       const g = normalizeGroups(data.groups)
@@ -69,6 +70,8 @@ const request = async (name, data) => {
     case 'draft': {
       const { lang, mode, goal } = data
       last.draft = data
+      planning({ workspace: 'abc', name: 'Codex', model: 'gpt-example', effort: 'medium' })
+      assert.match($('#busy').textContent, /Codex · gpt-example · medium/)
       const clarify = mode === 'ask' && goal === '이 프로젝트의 코드를 확인해줘'
       const trace =
         mode === 'ask'
@@ -88,7 +91,6 @@ const request = async (name, data) => {
           providers,
           source,
           stats: [],
-          planners: ['codex'],
           policy: {
             ...preferences(data.policy),
             pool: selection(groups),
@@ -126,8 +128,9 @@ const mock = {
   storage: { get: async (n) => store.get(n) || null, set: async (k, v) => store.set(k, v) },
   plugin: {
     request,
-    on: (_, cb) => {
-      listener = cb
+    on: (name, cb) => {
+      if (name === 'governor.planner') planning = cb
+      else listener = cb
     }
   },
   on: () => {},
@@ -159,13 +162,16 @@ assert.ok($('#inventory').textContent.includes('78%'))
 type('#goal', '메모 추가')
 await click('#enhance')
 assert.ok($('#goal').value.includes('improved'))
+assert.match($('#transient').textContent, /계획 도우미 · Codex · gpt-example · medium/)
 await click('#undo')
 assert.equal($('#goal').value, '메모 추가')
 await click('[data-mode="ask"]')
-assert.match($('#hint').textContent, /읽기 전용/)
+assert.match($('#hint').textContent, /Orca 자동 선택.*읽기 전용/)
 await click('#submit')
 assert.ok($('#transient').textContent.includes('<img') && !$('#transient img'))
 assert.match($('#transient').textContent, /참고한 파일 2개 · Codex/)
+assert.match($('#transient').textContent, /gpt-example/)
+assert.match($('#transient').textContent, /#1234/)
 assert.match($('#transient').textContent, /src\/Orders.ts:12–25/)
 assert.match($('#transient').textContent, /실행하지 않음/)
 assert.equal($('#transient details').open, false)
@@ -233,6 +239,7 @@ await update('[data-member="' + active + '"]', true)
 await update('[data-member="' + second + '"]', true)
 await update('[data-group="switching"]', true)
 assert.match($('#groups').textContent, /Other chats/)
+assert.match($('#groups').textContent, /Ask, planning and execution use only group members/)
 await update('[data-group="strategy"]', 'custom')
 await update('[data-rule="0"]', 'active')
 await update('[data-floor="' + active + '"]', '80')
@@ -243,7 +250,15 @@ assert.equal(selection(groups).rules[0], 'active')
 assert.equal(selection(groups).floors[active], 80)
 assert.ok(!$('#settings .clip input'))
 assert.equal($('#composer').hidden, false)
-assert.equal($('[data-mode="ask"]'), null)
+assert.ok($('[data-mode="ask"]'))
+assert.ok($('[data-setting="planner"] option[value="codex"]'))
+assert.ok($('[data-setting="askCode"]'))
+await click('[data-mode="ask"]')
+type('#goal', 'Review the API')
+await click('#submit')
+assert.equal(last.draft.groupRevision, 'new')
+assert.match($('#transient').textContent, /#5678/)
+assert.equal(outbound.filter((n) => n === 'start').length, 2)
 type('#goal', 'Add a deterministic sort order.')
 await click('[data-mode="plan"]')
 await click('#submit')
@@ -251,6 +266,7 @@ assert.match($('#work').textContent, /5678/)
 assert.ok($('#work').textContent.includes('Complexity estimate'))
 await click('[data-action="export"]')
 assert.doesNotMatch(last.report, /a{24}|b{24}/)
+assert.match(last.report, /Planner · Codex · gpt-example · medium/)
 await click('[data-action="execute"]')
 await click('#options')
 await update('[data-setting="autoCheck"]', true)
@@ -273,7 +289,6 @@ const preview = await draft({
   providers,
   source,
   stats: [],
-  planners: [],
   policy: preferences({ planner: 'local' })
 })
 book.run = {

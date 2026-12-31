@@ -19,7 +19,7 @@ orca plugin update probakcha.governor
 For a new GitHub installation, review the access notice and run the approval command Orca prints only if you agree.
 
 ```sh
-orca plugin install probakcha/orca-governor@v2.1.0
+orca plugin install probakcha/orca-governor@v2.2.0
 ```
 
 Open with `orca plugin open probakcha.governor`. The update preserves workspace preferences, history, account groups and statistics. Regenerate an old preview for current project and account information. There is no automatic replay on upgrade. Governor supports local folders and Git worktrees. SSH, WSL and paired servers are excluded.
@@ -29,8 +29,18 @@ Open with `orca plugin open probakcha.governor`. The update preserves workspace 
 - **Auto** chooses the steps, tools and routing. It pauses for unresolved product questions, sensitive changes, existing edits, conflicts or insufficient evidence of available resources.
 - **Plan** previews the scope, acceptance criteria and routing. Use **Revise plan** to change the brief and **Run plan** to start. Save a Markdown copy of a plan or report at any time.
 - **Enhance** expands a request with acceptance criteria. **Undo** restores the original. Import UTF-8 Markdown or plain text up to 6,000 characters with the paperclip.
-- **Ask** answers without starting implementation. It needs a signed-in planner CLI. The button is hidden for projects restricted to a group because a system CLI may use an unrelated login.
+- **Ask** answers questions about the project without starting implementation. It also works with a selected account group.
 - Ctrl or ⌘ with Enter submits the current mode. Switch between English and Korean at the top of the panel.
+
+## Planning with Orca accounts
+
+**Orca Auto** is the default. Ask, Enhance, Plan and the planning stage of Auto compare the Codex, Claude and Antigravity accounts and models available in Orca. Small copy edits favor light models. Complex diagnostics and high-impact changes favor deeper reasoning. The choice accounts for supported effort levels, estimated usage, reserves, excluded agents and the selected project group.
+
+- Each provider starts with its active account. A group with automatic switching enabled can also authorize a Codex or Claude switch during planning. Antigravity uses its active account only.
+- **Settings → Models, limits & verification → Planner** can pin a provider while leaving model and effort automatic. Pinning an execution agent, model or effort does not pin the planner. **Local rules** skips AI planning.
+- Auto selection and project groups require known quota. A manually selected provider outside a group can use an active account with unknown quota when **Require known quota** is off.
+- The progress line shows the selected model. Expand **Planner** or the source details under an answer for the masked account and routing reason. A successful plan can be reused for up to five minutes while the goal, project snapshot, policy and route match. Ask replies are never reused.
+- If no eligible route is available or the reply cannot be verified, Governor shows local information or a draft and holds automatic execution for review. It neither retries the message nor falls back to a separate login.
 
 ## Ask about the code
 
@@ -38,7 +48,7 @@ Open with `orca plugin open probakcha.governor`. The update preserves workspace 
 
 Governor looks for a project in the current workspace, up to three levels and 64 directories deep. A unique project or a project named in your request takes priority. If there are several plausible targets, select one in the panel.
 
-Expand **Source files** below an answer to see the sampled line ranges and detected test and build commands. Ask leaves the project unchanged and runs no project checks. Review suggestions against the cited files. Include a location such as `src/worker.ts:100` to focus the review.
+Expand **Source files** below an answer to see the sampled line ranges and detected test and build commands. Governor starts no implementation steps or project checks in Ask. Review suggestions against the cited files. Include a location such as `src/worker.ts:100` to focus the review.
 
 For questions about Governor itself, the panel checks the installed version and running state. It can review its own packaged source when you ask about the installed copy or the workspace has no Governor checkout. It excludes unrelated workspace code even when the package cannot be read.
 
@@ -92,11 +102,11 @@ Governor keeps the current account across related steps when it has enough capac
 
 Governor is an independent community plugin. Its trusted Node worker runs with the local user's OS permissions. Orca grants `workspace:read`, `agent:read`, `agent:launch` and `storage:own`. It installs no global hooks or proxy. The worker uses the local Orca CLI for discovery, account selection and agent launches. It keeps masked labels and opaque keys for routing and does not store raw account records or sign-in secrets. No developer service or analytics endpoint is involved.
 
-Without a group, planning can use a system `codex`, `claude` or `agy` executable with its own login and default model. It receives your goal, stack, file names and check options. With a group, Governor prepares a local draft and the authorized coding agent examines the project and chooses the implementation.
+Each new AI planning request opens a background Orca chat with your goal, stack, file names and check options. Governor requests a response without tools or edits. It rejects replies with recorded tool use or messages from another turn. Normal Orca chat permissions still apply. The planner has no enforced read-only sandbox. **Stop waiting** does not recall a message. Stop a submitted turn in its chat.
 
-**Code sharing in Ask is on by default.** Turn off **Settings → Include relevant code and documents in Ask** to omit file contents. Only Ask can send excerpts through standard input, up to seven files and 12,000 characters total. In a Git repository it samples tracked files. Governor filters hidden paths, symbolic links, generated files, common credential files and lines resembling secrets. Filtering is imperfect. Disable excerpts before asking about a repository with sharing restrictions.
+**Code sharing in Ask is on by default.** Turn off **Settings → Include relevant code and documents in Ask** to omit file contents. Only Ask can send excerpts, up to seven files and 12,000 characters total. In a Git repository it samples tracked files. Governor filters hidden paths, symbolic links, generated files, common credential files and lines resembling secrets. Filtering is imperfect. Disable excerpts before asking about a repository with sharing restrictions.
 
-Governor keeps Ask replies and excerpts out of its saved plans and history. The planner CLI and provider can retain their own records. Calls may consume quota or incur charges. Execution agent command arguments may be visible to other local processes. Keep secrets out of prompts.
+Governor keeps Ask replies and excerpts out of its own saved plans and history. Requests and replies remain in Orca chat. Service retention policies and charges apply. **Planning, Ask and execution prompts, including any shared excerpts, may be visible in local process arguments.** Keep secrets out of prompts.
 
 **Settings → Clear history** deletes Governor's saved plan, run history and statistics for the current workspace. It preserves account groups, preferences, existing Orca chats and exported files.
 

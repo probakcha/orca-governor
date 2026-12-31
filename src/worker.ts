@@ -6,7 +6,6 @@ import type { Book, Mode, Provider, Source, RecordValue } from './types.ts'
 import {
   cli,
   accountCall,
-  cliPlanners,
   contextFor,
   discover,
   fromWorkspaceList,
@@ -20,7 +19,8 @@ import { LaunchGate, checkPolicy, hostBusy } from './gate.ts'
 import type { Port } from './engine.ts'
 import { draft, prepare } from './planning.ts'
 import { reviewFor, reviewTrace } from './review.ts'
-import { decideHelper } from './router.ts'
+import { plannerRoute, planningPolicy, canPlan } from './router.ts'
+import { askOrca } from './orca-planner.ts'
 import type { Plan } from './types.ts'
 
 const fingerprint = (s: Source) =>
@@ -265,7 +265,8 @@ export default function activate(orca: OrcaWorkerApi) {
   function on(name: string, fn: (input: RecordValue, signal: AbortSignal) => Promise<unknown>) {
     orca.panels.handle(name, async (x, { signal }) => {
       try {
-        return { ok: true, data: await fn(object(x), signal) }
+        // Orca rejects nested undefined values (e.g. absent Ask health or quota).
+        return { ok: true, data: asJson(await fn(object(x), signal)) }
       } catch (e) {
         const code = e instanceof Error && /^[A-Z_]{2,56}$/.test(e.message) ? e.message : 'WORKER_ERROR'
         return { ok: false, code }
@@ -303,13 +304,11 @@ export default function activate(orca: OrcaWorkerApi) {
       await report(s, book)
     }
     const context = await port.context(s, '')
-    const planners = cliPlanners(s)
     return {
       workspace: { label: s.label, branch: s.branch, id: key, contextId: s.id },
       context,
       book,
       groups: await groups(s),
-      planners,
       cli: !!binary('orca', s.path),
       providers:
         data.fast === true ? cache.get(key)?.data || [] : await getProviders(s, data.refresh === true)
@@ -379,16 +378,16 @@ export default function activate(orca: OrcaWorkerApi) {
       if (b.run && active(b.run.phase)) throw new Error('ALREADY_ACTIVE')
       const [context, providers, config] = await Promise.all([
         port.context(s, goal, mode === 'ask'),
-        getProviders(s),
+        getProviders(s, policy.planner !== 'local'),
         groups(s)
       ])
       if ((x.groupRevision || '') !== config.revision) throw Error('GROUP_CHANGED')
       policy.groupRevision = config.revision
       const group = selection(config)
       if (group) policy.pool = group
-      if (group && mode === 'ask') throw Error('ASK_POOL')
-      await checkConsent(s, policy.autoCheck)
-      const planners = cliPlanners(s)
+      if (mode === 'plan' || mode === 'auto') await checkConsent(s, policy.autoCheck)
+      const key = fingerprint(s)
+      const planner = plannerRoute({ goal, mode, lang, policy, providers, stats: b.stats })
       const saved = object(await orca.storage.get('prefs.' + fingerprint(s)))
       const reading =
         mode === 'ask'
@@ -399,7 +398,7 @@ export default function activate(orca: OrcaWorkerApi) {
               x.policy != null &&
                 object(x.policy).askCode === true &&
                 saved.askCode !== false &&
-                !!decideHelper(policy, providers, planners),
+                !!planner,
               signal
             )
           : undefined
@@ -415,14 +414,14 @@ export default function activate(orca: OrcaWorkerApi) {
         context: reading?.context || context,
         review: reading?.review,
         providers,
-        planners,
         stats: b.stats
       }
-      const memo = advice.get(fingerprint(s))
+      const memo = advice.get(key)
       const cacheKey = JSON.stringify([
         lang,
         goal,
         policy,
+        planner && [planner.agent, planner.account?.key, planner.model, planner.effort],
         context.root,
         context.choices,
         context.revision,
@@ -434,25 +433,104 @@ export default function activate(orca: OrcaWorkerApi) {
         context.tools,
         context.paths
       ])
-      const p =
-        mode !== 'ask' && memo && memo.key === cacheKey && memo.until > Date.now()
-          ? prepare(params, memo.plan)
-          : await draft(params, signal)
+      const matching = mode !== 'ask' && memo && memo.key === cacheKey && memo.until > Date.now()
+      const safe = async () => {
+        if (!alive || signal.aborted) throw Error('ABORTED')
+        if (
+          !orca.grantedCapabilities.includes('agent:launch') ||
+          !orca.grantedCapabilities.includes('agent:read')
+        )
+          throw Error('ACCESS')
+        if (editing.has(projectOf(s))) throw Error('GROUP_CHANGED')
+        await focused(key)
+        checkPolicy(policy, await groups(s))
+        if (reading?.review.enabled && object(await orca.storage.get('prefs.' + key)).askCode === false)
+          throw Error('REVIEW_REQUIRED')
+      }
+      let attempted = false
+      let p = matching
+        ? prepare(params, memo.plan)
+        : await draft(params, signal, async (source, route, prompt) => {
+            await safe()
+            if (!route.account) throw Error('ACCOUNT_UNAVAILABLE')
+            const account = route.account
+            orca.panels.post('governor.planner', {
+              workspace: key,
+              name: route.name,
+              model: route.model,
+              effort: route.effort
+            })
+            attempted = true
+            // Hold quota for other workspaces while Orca processes this request.
+            // The global login lease is needed only until the send receipt.
+            claims.set(key, {
+              project: projectOf(s),
+              files: [],
+              agent: route.agent,
+              member: account.key,
+              cost: account.estimate.cost
+            })
+            try {
+              return await askOrca(
+                {
+                  call: (args, ms, abort) => cli(s.path, args, ms, abort),
+                  permit: (send) =>
+                    gate.withRoute(
+                      {
+                        account: (args) => accountCall(s, args),
+                        policies: () => groups(s),
+                        host: () => cli(s.path, ['agent', 'list'], 8000, signal),
+                        refresh: () => getProviders(s, true),
+                        invalidate: () => cache.clear(),
+                        providerBusy: () => heldByOthers(s).some((c) => c.agent === route.agent),
+                        safe,
+                        changed: async () => {
+                          advice.clear()
+                        }
+                      },
+                      route,
+                      planningPolicy(policy),
+                      send
+                    ),
+                  beforeSend: async () => {
+                    if (!canPlan(route, await getProviders(s, true), policy))
+                      throw Error('ACCOUNT_CHANGED')
+                    await safe()
+                  }
+                },
+                source,
+                route,
+                prompt,
+                mode,
+                lang,
+                signal
+              )
+            } finally {
+              claims.delete(key)
+              cache.clear()
+            }
+          })
       if (signal.aborted) throw new Error('ABORTED')
-      if (mode !== 'ask' && !p.plan.note) {
-        advice.set(fingerprint(s), { key: cacheKey, until: Date.now() + 5 * 60000, plan: p.plan })
+      if (attempted) {
+        const latest = await getProviders(s, true)
+        if (mode === 'auto' || mode === 'plan') p = prepare({ ...params, providers: latest }, p.plan)
+      }
+      if (!matching && mode !== 'ask' && !p.plan.note && p.plan.plannerRoute) {
+        advice.set(key, { key: cacheKey, until: Date.now() + 5 * 60000, plan: p.plan })
         if (advice.size > 8) advice.delete(advice.keys().next().value!)
       }
+      if (signal.aborted) throw new Error('ABORTED')
+      checkPolicy(policy, await groups(s))
       await focused(fingerprint(s))
+      const live = attempted ? cache.get(key)?.data : undefined
       if (mode === 'ask' && reading) {
-        checkPolicy(policy, await groups(s))
-        return { preview: p, trace: reviewTrace(reading.review) }
+        return { preview: p, trace: reviewTrace(reading.review), providers: live }
       }
-      if (mode === 'enhance') return { preview: p }
+      if (mode === 'enhance') return { preview: p, providers: live }
       await port.verifyPolicy?.(s, p)
       b.preview = p
       await report(s, b)
-      return { preview: p }
+      return { preview: p, providers: live }
     })
   })
   on('start', async (x) => {

@@ -80,10 +80,6 @@ function errorText(code) {
       '작업 완료 기록을 확인할 수 없습니다. 원래 대화를 확인하세요.',
       'No matching record. Check the original conversation.'
     ],
-    ASK_POOL: [
-      '이 그룹에서는 별도 로그인인 질문 도우미가 꺼져 있어요. 계획을 이용하세요.',
-      'The external Ask helper is off for this group. Use Plan instead.'
-    ],
     NO_WORKSPACE: ['프로젝트나 폴더를 먼저 열어주세요.', 'Open a project or folder in Orca first.'],
     NOT_LOCAL: ['현재 버전은 로컬 프로젝트를 지원합니다.', 'This version supports local workspaces.'],
     NOT_PROJECT: ['프로젝트 전용 폴더를 선택하세요.', 'Select a project folder.'],
@@ -92,8 +88,8 @@ function errorText(code) {
       'Workspace changed. Refresh before continuing.'
     ],
     ASK_UNAVAILABLE: [
-      '답변을 받을 수 없습니다. 설정에서 로그인된 계획용 CLI를 선택하세요.',
-      'No answer available. Choose a signed-in planner CLI in Settings.'
+      '답변을 받을 수 없습니다. Orca 계정과 계획 도우미 설정을 확인하세요.',
+      'No answer available. Check your Orca accounts and planner settings.'
     ],
     INVALID_GOAL: ['2자 이상 6,000자 이하로 입력하세요.', 'Enter between 2 and 6,000 characters.'],
     SECRET: [
@@ -182,7 +178,6 @@ function updateControls() {
     .forEach((a) => (a.disabled = busy))
 }
 function renderBase() {
-  if (pool() && mode === 'ask') mode = 'plan'
   document.documentElement.lang = lang
   $('locale').textContent = t('EN', '한국어')
   for (const [id, title] of [
@@ -207,13 +202,16 @@ function renderBase() {
         )
   $('enhance').querySelector('span').textContent = t('프롬프트 향상', 'Enhance')
   $('undo').textContent = t('원문 복원', 'Undo')
-  $('cancel').textContent = t('취소', 'Cancel')
+  $('cancel').textContent = t('대기 취소', 'Stop waiting')
+  $('cancel').title = t(
+    '이미 전송된 요청은 Orca 채팅에서 중지하세요.',
+    'Stop a submitted request in its Orca chat.'
+  )
   $('modes').setAttribute('aria-label', t('실행 모드', 'Mode'))
   $('modes').innerHTML = ['ask', 'plan', 'auto']
-    .map((m, i) =>
-      m === 'ask' && pool()
-        ? ''
-        : `<button data-mode="${m}" aria-pressed="${mode === m}">${t(['질문', '계획', '자동'][i], ['Ask', 'Plan', 'Auto'][i])}</button>`
+    .map(
+      (m, i) =>
+        `<button data-mode="${m}" aria-pressed="${mode === m}">${t(['질문', '계획', '자동'][i], ['Ask', 'Plan', 'Auto'][i])}</button>`
     )
     .join('')
   $('submit').querySelector('span').textContent =
@@ -221,35 +219,50 @@ function renderBase() {
   const assistant = plannerName()
   $('hint').textContent =
     mode === 'ask'
-      ? assistant === t('로컬 규칙', 'Local rules')
-        ? t(
-            '사용 가능한 AI 도우미가 없어서 로컬 정보만 확인합니다.',
-            'No available AI planner. Only local details can be shown.'
-          )
-        : policy.askCode
-          ? t(
-              '관련 코드와 문서 일부를 ' + assistant + '에 보내 읽기 전용으로 검토합니다.',
-              'Read-only review. Relevant excerpts go to ' + assistant + '.'
-            )
-          : t(
-              '파일 내용은 제외하고 ' + assistant + '에 질문합니다.',
-              'Ask ' + assistant + ' without sharing file contents.'
-            )
-      : mode === 'plan'
-        ? t(
-            '검토 후 실행합니다. 계획 단계에서는 코드를 바꾸지 않아요.',
-            'Review before running. Planning leaves project code untouched.'
-          )
-        : t(
-            '계획부터 검증까지 맡기세요. 필요한 결정만 물어볼게요.',
-            'Governor plans, runs and checks the work. You decide what matters.'
-          )
+      ? policy.planner === 'local'
+        ? t('로컬에서 프로젝트 정보만 확인합니다.', 'Only local project details will be shown.')
+        : assistant +
+          ' · ' +
+          (policy.askCode
+            ? t(
+                '관련 코드와 문서 일부를 새 채팅에 담아 읽기 전용 검토를 요청합니다.',
+                'Requests a read-only review with relevant excerpts in a new chat.'
+              )
+            : t(
+                '파일 내용은 제외하고 새 채팅에 질문합니다.',
+                'Asks in a new chat without file contents.'
+              ))
+      : assistant +
+        ' · ' +
+        (mode === 'plan'
+          ? t('먼저 계획을 확인하고 실행 여부를 정하세요.', 'Review the plan before running.')
+          : t('계획부터 실행과 검증까지 맡기세요.', 'Plan, run and verify the work.'))
   const w = snapshot?.workspace
   $('workspace').innerHTML =
     `<svg class="glyph" viewBox="0 0 24 24"><path d="M3 6a2 2 0 0 1 2-2h5l2.5 3H19a2 2 0 0 1 2 2v9a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2Z"/></svg><span class="clip">${esc(w ? w.label + (snapshot.context.root ? '  /  ' + snapshot.context.root : '') + (w.branch ? '  /  ' + w.branch : '') : t('작업 공간', 'Workspace'))}</span>`
   $('privacy').innerHTML = fold(
     t('계획 도우미 및 데이터 범위', 'Planner & data use'),
-    `<p class="note">${esc(t('계획 도우미', 'Planner'))} · ${esc(assistant)}</p><p>${esc(t('AI 도우미에 목표와 프로젝트 정보, 파일 이름을 보낼 수 있습니다. 질문할 때는 관련 코드와 문서 일부도 보낼 수 있어요. 설정에서 파일 내용을 제외할 수 있습니다. 도우미는 별도로 로그인된 계정을 쓸 수 있고, 해당 서비스의 기록 정책이 적용됩니다. 실행 시 Orca 에이전트가 프로젝트에 접근하며 사용량이 차감될 수 있습니다.', 'The planner can receive your goal, project details and file names. Ask can also send relevant excerpts. Turn this off in Settings. The planner may use a separate login and its own history policy. Running uses your chosen Orca agent with project access and may use quota.'))}</p><p class="note">${esc(t('계획과 검증 결과는 이 기기의 플러그인 저장소에 남습니다. 설정에서 삭제할 수 있어요.', 'Plans and results stay in local plugin storage. Clear them in Settings.'))}</p>`
+    '<p class="note">' +
+      esc(assistant + ' · ' + groupName()) +
+      '</p>' +
+      '<p>' +
+      t(
+        '자동 선택은 요청 난이도, 지원 모델, 남은 사용량을 고려합니다. 질문과 계획은 도구 사용과 수정을 금지하도록 요청하지만 Orca의 일반 채팅 권한이 적용됩니다.',
+        'Auto considers difficulty, supported models and quota. Ask and planning request no tools or edits. Standard Orca chat permissions still apply.'
+      ) +
+      '</p>' +
+      '<p>' +
+      t(
+        '목표, 프로젝트 정보와 파일 이름이 새 Orca 채팅에 남고 로컬 명령 인수에 표시될 수 있어요. 질문할 때는 설정에서 허용한 코드 발췌도 포함됩니다. 비밀값은 제외하세요.',
+        'The goal, project details, file names and any enabled Ask excerpts can appear in local process arguments and remain in the new Orca chat. Omit secrets.'
+      ) +
+      '</p>' +
+      '<p class="muted note">' +
+      t(
+        '계획과 실행에 사용량이 차감될 수 있어요. 설정에서 기록을 지워도 Orca 대화는 유지됩니다.',
+        'Planning and execution can consume quota. Clearing Governor history leaves Orca chats intact.'
+      ) +
+      '</p>'
   )
   renderInventory()
   renderWork()
@@ -258,17 +271,20 @@ function renderBase() {
   updateControls()
 }
 function plannerName() {
-  if (pool()) return t('로컬 초안 · 계정 그룹 적용', 'Local draft · group applied')
   if (policy.planner === 'local') return t('로컬 규칙', 'Local rules')
-  if (policy.planner !== 'auto') return names[policy.planner] || policy.planner
-  const eligible = (snapshot?.providers || []).filter(
-    (p) =>
-      snapshot.planners.includes(p.id) &&
-      !policy.blocked.includes(p.id) &&
-      !p.unavailable &&
-      p.remaining > policy.reserve
+  return policy.planner === 'auto'
+    ? t('Orca 자동 선택', 'Orca Auto')
+    : names[policy.planner] || policy.planner
+}
+
+function plannerOptions() {
+  const available = snapshot.providers.filter(
+    (p) => Object.hasOwn(names, p.id) && p.accounts?.length && p.models?.length
   )
-  return eligible.sort((a, b) => b.remaining - a.remaining)[0]?.name || t('로컬 규칙', 'Local rules')
+  const rows = available.map((p) => [p.id, names[p.id]])
+  if (Object.hasOwn(names, policy.planner) && !available.some((p) => p.id === policy.planner))
+    rows.push([policy.planner, names[policy.planner] + t(' · 사용 불가', ' · unavailable')])
+  return [['auto', t('Orca 자동 선택', 'Orca Auto')], ['local', t('로컬 규칙', 'Local rules')], ...rows]
 }
 
 function renderSettings() {
@@ -285,13 +301,7 @@ function renderSettings() {
       ['balanced', t('균형', 'Balanced')],
       ['quality', t('품질', 'Quality')]
     ]),
-    pool()
-      ? ''
-      : sel('planner', t('계획 도우미', 'Planner'), [
-          ['auto', automatic[1]],
-          ['local', t('로컬 규칙', 'Local rules')],
-          ...snapshot.planners.map((id) => [id, names[id] || id])
-        ]),
+    sel('planner', t('계획 도우미', 'Planner'), plannerOptions()),
     `<label>${t('예비 사용량 (%)', 'Reserve (%)')}<input data-setting="reserve" min="0" max="95" type="number" value="${esc(policy.reserve)}"></label>`,
     `<label>${t('최대 실행 횟수', 'Max launches')}<input data-setting="limit" min="1" max="6" type="number" value="${esc(policy.limit)}"></label>`,
     policy.autoCheck
@@ -370,13 +380,11 @@ function renderSettings() {
     '</span>' +
     button('groups', t('계정 관리', 'Manage accounts')) +
     '</div>' +
-    (pool()
-      ? ''
-      : '<label class="line space"><input type="checkbox" data-setting="askCode" ' +
-        (policy.askCode ? 'checked' : '') +
-        '>' +
-        t('질문할 때 관련 코드와 문서 일부 포함', 'Include relevant code and documents in Ask') +
-        '</label>') +
+    '<label class="line space"><input type="checkbox" data-setting="askCode" ' +
+    (policy.askCode ? 'checked' : '') +
+    '>' +
+    t('질문할 때 관련 코드와 문서 일부 포함', 'Include relevant code and documents in Ask') +
+    '</label>' +
     testOptions +
     fold(
       t('모델·한도·검증 설정', 'Models, limits & verification'),
@@ -395,14 +403,12 @@ function renderSettings() {
           'Retries count toward the limit. The reserve is checked before launch.'
         ) +
         '</p>' +
-        (pool()
-          ? ''
-          : '<p class="muted note">' +
-            t(
-              '계획용 CLI는 Orca와 다른 시스템 로그인을 사용할 수 있어요.',
-              'The planner CLI may use a separate system login.'
-            ) +
-            '</p>') +
+        '<p class="muted note">' +
+        t(
+          '계획 도우미는 실행 설정과 별도로 모델과 추론 수준을 선택합니다. 계정 그룹과 예비분은 함께 적용됩니다.',
+          'The planner selects its own model and effort. Both stages respect your group and reserve.'
+        ) +
+        '</p>' +
         fold(t('사용할 에이전트', 'Allowed agents'), pick),
       expanded
     ) +
@@ -743,7 +749,7 @@ function renderGroups() {
       '<label class="line space"><input type="checkbox" data-group="switching" ' +
       (group.switching ? 'checked' : '') +
       '>' +
-      t('자동 계정 전환', 'Switch accounts automatically') +
+      t('계획과 실행에 자동 계정 전환 허용', 'Allow account switching for planning and execution') +
       '</label>' +
       (group.switching
         ? msg(
@@ -776,8 +782,8 @@ function renderGroups() {
         : '') +
       '<p class="muted note">' +
       t(
-        '그룹을 쓰면 별도 시스템 로그인 대신 기기에서 초안을 만들고, 선택한 계정의 에이전트가 구체화합니다. Antigravity는 현재 계정만 지원합니다.',
-        'With a group, draft locally and let the selected agent refine the work. Antigravity uses the active login only.'
+        '질문·계획·실행에는 그룹에 포함한 계정만 사용합니다. Antigravity는 현재 계정만 지원합니다.',
+        'Ask, planning and execution use only group members. Antigravity uses the active login only.'
       ) +
       '</p>' +
       button('group-remove', t('그룹 삭제', 'Delete group'), 'bare danger')
@@ -912,6 +918,12 @@ function drawRoute(r) {
     '</small>'
   )
 }
+function plannerDetails(p) {
+  const r = p.plan.plannerRoute
+  if (!r) return ''
+  const title = [t('계획 도우미', 'Planner'), r.name, r.model, r.effort].filter(Boolean).join(' · ')
+  return fold(title, drawRoute(r))
+}
 function tasks(p, done = 0) {
   return p.tasks
     .map(
@@ -925,6 +937,7 @@ function renderPreview(p) {
   const q = p.plan.question
   return `<div class="box"><div class="line wrap spread"><h2>${q ? t('결정이 필요해요', 'One decision') : t('실행 계획', 'Execution plan')}</h2>${tag(p.plan.source === 'local' ? t('로컬 규칙', 'Local rules') : names[p.plan.source] || p.plan.source)}</div>
  ${p.context.root ? '<p class="muted note">' + esc(t('대상 폴더 · ', 'Target folder · ') + p.context.root) + '</p>' : ''}
+ ${plannerDetails(p)}
  <p class="pre">${esc(p.plan.brief)}</p>
  ${q ? `<div class="notice">${esc(q)}</div><textarea id="answer" rows="2" placeholder="${t('원하는 결과를 적어주세요.', 'Specify the outcome.')}"></textarea>` : ''}
  ${p.reviews.map((x) => msg(x)).join('')}${p.blocks.map((x) => msg(x, true)).join('')}
@@ -999,7 +1012,7 @@ function renderRun(r) {
  <div class="runmeter">${meter((n / p.tasks.length) * 100)}</div>
  <h3>${r.index + 1} / ${p.tasks.length} · ${esc(p.tasks[r.index].title)}</h3>${drawRoute(r.route)}
  <p class="note">${esc(r.status)}</p>
- ${evidence ? fold(t('결과와 검증', 'Evidence'), evidence, !active() && !canResume) : ''}${checkpoint}${fold(t('단계와 완료 조건', 'Steps & acceptance'), tasks(p, n) + items(p.plan.acceptance))}
+ ${evidence ? fold(t('결과와 검증', 'Evidence'), evidence, !active() && !canResume) : ''}${checkpoint}${fold(t('단계와 완료 조건', 'Steps & acceptance'), plannerDetails(p) + tasks(p, n) + items(p.plan.acceptance))}
  ${fold(t('실행 기록', 'Activity'), log + `<small>${esc(r.session || r.handle)}</small>`)}
  <div class="line wrap end section">${button('report', t('보고서 저장', 'Save report'), 'bare')}
  ${active() ? button('stop', t('후속 실행 중단', 'Stop queue'), 'danger') : (r.session ? button('answer', t('응답 확인', 'Read reply')) : '') + button('again', t('목표 불러오기', 'Reuse goal'), 'bare') + resume}</div>
@@ -1075,7 +1088,8 @@ function reviewDetails(p, trace) {
     helpers && !checked ? t('파일 본문이 포함되지 않았습니다.', 'No file contents included.') : ''
   return fold(
     caption + (helpers ? ' · ' + helpers : ''),
-    '<p class="muted note">' +
+    (p.plan.plannerRoute ? drawRoute(p.plan.plannerRoute) : '') +
+      '<p class="muted note">' +
       esc(metadata) +
       '</p>' +
       (status ? '<p>' + esc(status) + '</p>' : '') +
@@ -1089,10 +1103,11 @@ function reviewDetails(p, trace) {
   )
 }
 function showExtra(type, text, details = '') {
-  $('transient').hidden = !text
-  $('transient').innerHTML = text
-    ? `<div class="box"><div class="line spread"><h2>${esc(type)}</h2>${button('dismiss', '×', 'bare')}</div><p class="pre">${esc(text)}</p>${details}</div>`
-    : ''
+  $('transient').hidden = !text && !details
+  $('transient').innerHTML =
+    text || details
+      ? `<div class="box"><div class="line spread"><h2>${esc(type)}</h2>${button('dismiss', '×', 'bare')}</div>${text ? '<p class="pre">' + esc(text) + '</p>' : ''}${details}</div>`
+      : ''
 }
 function setBusy(text = '', cancel = false) {
   busy = !!text
@@ -1207,12 +1222,21 @@ async function compose(type) {
       : t('요청을 분석하고 있어요', 'Analyzing the request'),
     true
   )
-  const { preview: p, trace } = await request(
+  const {
+    preview: p,
+    trace,
+    providers
+  } = await request(
     'draft',
     { mode: type, lang, goal, policy, groupRevision: snapshot.groups?.revision || '' },
     controller.signal
   )
   if (id !== epoch || controller.signal.aborted) return
+  if (providers) {
+    snapshot.providers = providers
+    renderInventory()
+    renderSettings()
+  }
   if (type === 'ask') {
     showExtra(
       t('답변', 'Answer'),
@@ -1233,7 +1257,11 @@ async function compose(type) {
     transient = { expanded: full }
     undo = goal
     $('goal').value = full
-    showExtra(t('향상 결과', 'Enhanced'), [p.plan.note, p.plan.question].filter(Boolean).join('\n'))
+    showExtra(
+      t('향상 결과', 'Enhanced'),
+      [p.plan.note, p.plan.question].filter(Boolean).join('\n'),
+      plannerDetails(p)
+    )
     updateControls()
     return
   }
@@ -1247,6 +1275,19 @@ async function exportFile(r) {
   const parts = [
     '# Governor',
     p.plan.goal,
+    ...(p.plan.plannerRoute
+      ? [
+          [
+            t('계획 도우미', 'Planner'),
+            p.plan.plannerRoute.name,
+            p.plan.plannerRoute.model,
+            p.plan.plannerRoute.effort,
+            p.plan.plannerRoute.account?.label
+          ]
+            .filter(Boolean)
+            .join(' · ')
+        ]
+      : []),
     '## ' + t('요구사항', 'Brief'),
     p.plan.brief,
     ...p.tasks
@@ -1480,6 +1521,17 @@ $('settings').onchange = (e) =>
         : [...new Set([...policy.blocked, provider])]
     await savePolicy()
   })
+bridge.plugin.on('governor.planner', (event) => {
+  if (!controller || controller.signal.aborted || event.workspace !== snapshot?.workspace.id) return
+  $('busy').querySelector('span').textContent = [
+    t('계획 도우미', 'Planner'),
+    event.name,
+    event.model,
+    event.effort
+  ]
+    .filter(Boolean)
+    .join(' · ')
+})
 bridge.plugin.on('governor.update', (event) => {
   if (event.workspace !== snapshot?.workspace.id) return
   clearTimeout(changedTimer)

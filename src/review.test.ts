@@ -4,7 +4,7 @@ import { link, mkdir, mkdtemp, readFile, rename, rm, symlink, writeFile } from '
 import { dirname, join } from 'node:path'
 import { tmpdir } from 'node:os'
 import { binary, contextFor, runFile, verify } from './local.ts'
-import { advisorPrompt, agyResult, draft, taskPrompt } from './planning.ts'
+import { advisorPrompt, draft, taskPrompt } from './planning.ts'
 import { findProject, projectFile } from './project.ts'
 import { healthFrom, ownPackage, plainAnswer, reviewFor, reviewTrace } from './review.ts'
 import { preferences } from './types.ts'
@@ -25,7 +25,22 @@ const advisor: Provider = {
   unavailable: false,
   remaining: 80,
   reset: null,
-  models: []
+  models: [{ id: 'test', label: 'Test', primary: true, efforts: ['high'] }],
+  accounts: [
+    {
+      key: 'a'.repeat(24),
+      label: '#AAAA',
+      active: true,
+      system: false,
+      canSwitch: false,
+      unavailable: false,
+      duplicate: false,
+      remaining: 80,
+      updated: Date.now(),
+      reset: null,
+      windows: []
+    }
+  ]
 }
 async function fixture(
   run: (s: Source, put: (name: string, text: string) => Promise<void>) => Promise<void>
@@ -58,7 +73,6 @@ const askInput = (s: Source, context: Context) => ({
   policy: preferences({}),
   mode: 'ask' as const,
   lang: 'ko' as const,
-  planners: ['codex'],
   stats: []
 })
 
@@ -297,11 +311,7 @@ test('Git discovery examines tracked files only, scopes paths to the project and
   })
 })
 
-test('Ask treats the stream as data and reveals only allowlisted diagnostics', () => {
-  const row = JSON.stringify({ event: 'result', result: { status: 'SUCCESS', response: '방법입니다.' } })
-  assert.equal(agyResult('{"event":"init"}\n' + row + '\n'), '방법입니다.')
-  assert.equal(agyResult('{"event":"result","result":{"response":"partial","status":"ERROR"}}'), '')
-  assert.equal(agyResult('{"event":"step_update","response":"partial"}'), '')
+test('Ask reveals only allowlisted diagnostics', () => {
   assert.equal(healthFrom({ plugins: [{ pluginKey: 'bogus' }] }), undefined)
   const health = healthFrom({
     plugins: [

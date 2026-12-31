@@ -1,6 +1,6 @@
 import { test } from 'orca/testing'
 import assert from 'node:assert/strict'
-import { providersFrom, decideHelper, routeFor, kindFor, risky } from './router.ts'
+import { providersFrom, plannerRoute, routeFor, kindFor, risky } from './router.ts'
 import { preferences, initialBook, safeFile } from './types.ts'
 import { canReadLocal, receipt, launchArgs, dirtyPaths, redact } from './local.ts'
 import { draft, localPlan, normalizePlan, prepare, advisorPrompt } from './planning.ts'
@@ -34,9 +34,18 @@ const rateLimits = {
     weekly: { usedPercent: 60, resetsAt: date + 100 },
     session: { usedPercent: 10 }
   },
-  claude: { session: { usedPercent: 84 } }
+  claude: { updatedAt: date, session: { usedPercent: 84 } }
 }
-const providers = providersFrom(installed, models, { rateLimits }, date)
+const providers = providersFrom(
+  installed,
+  models,
+  {
+    rateLimits,
+    codex: { accounts: [{ id: 'one', email: 'one@example.test' }], activeAccountId: 'one' },
+    claude: { accounts: [{ id: 'two', email: 'two@example.test' }], activeAccountId: 'two' }
+  },
+  date
+)
 const context = {
   stack: ['TypeScript'],
   git: true,
@@ -58,7 +67,6 @@ const input: BriefInput = {
   source,
   providers,
   policy: preferences({}),
-  planners: ['codex'],
   stats: []
 }
 const base = localPlan(input.goal, input.context, 'ko')
@@ -156,12 +164,16 @@ test('local rules suggest checks, preserve source, and never call a provider', a
   assert.ok(localPlan('만들어줘', context, 'ko').question)
 })
 test('advisor selection honours budget and explicit user restrictions', () => {
-  assert.equal(decideHelper(preferences({ reserve: 40 }), providers, ['codex']), '')
+  const pick = (p: unknown) => plannerRoute({ ...input, policy: preferences(p) })?.agent
+  assert.equal(pick({ reserve: 40 }), undefined)
+  assert.equal(pick({ blocked: ['codex'] }), 'claude')
+  assert.equal(pick({ planner: 'local' }), undefined)
+  assert.equal(pick({ planner: 'claude', blocked: ['claude'] }), undefined)
+  assert.equal(pick({ planner: 'claude', agent: 'codex', model: 'mini', effort: 'low' }), 'claude')
   assert.equal(
-    decideHelper(preferences({ blocked: ['codex'] }), providers, ['codex', 'claude']),
-    'claude'
+    plannerRoute({ ...input, providers: providersFrom(installed, models, { rateLimits }, date) }),
+    null
   )
-  assert.equal(decideHelper(preferences({ planner: 'local' }), providers, ['codex']), '')
 })
 test('project context excludes modified file names and raw script text', () => {
   const prompt = advisorPrompt(

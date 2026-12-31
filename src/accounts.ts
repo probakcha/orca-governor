@@ -121,7 +121,14 @@ export function accountsFor(id: string, snapshot: unknown, now = Date.now()): Ac
     const q = object(a.active ? rates[id] : row?.rateLimits)
     const read = object(object(q.usageMetadata).readingAccount)
     const updated = Number(q.updatedAt || row?.updatedAt) || 0
+    const anti = object(root.antigravity)
     const staleIdentity =
+      (a.active &&
+        id === 'antigravity' &&
+        (anti.chatAgySignedOut === true ||
+          (anti.restoresSelectionAtLaunch === true &&
+            !!anti.selectedAccountId &&
+            anti.selectedAccountId !== a.code))) ||
       (!!scope && scope !== 'host') ||
       (!!read.runtime && read.runtime !== 'host') ||
       (Object.hasOwn(read, 'accountId') && (read.accountId ?? 'system') !== a.code) ||

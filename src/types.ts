@@ -118,6 +118,7 @@ export type Plan = {
   pieces: Piece[]
   risk: boolean
   source: string
+  plannerRoute?: Route
   note: string
   answer: string
 }
@@ -222,7 +223,6 @@ export type Snapshot = {
   workspace: Omit<Source, 'path' | 'selector' | 'project'>
   context: Context
   providers: Provider[]
-  planners: string[]
   cli: boolean
   book: Book
 }

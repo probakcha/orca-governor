@@ -574,7 +574,12 @@ meter,
   margin: 15px 0;
   gap: 9px;
 }
+#busy span {
+  min-width: 0;
+  overflow-wrap: anywhere;
+}
 #busy button {
+  flex-shrink: 0;
   margin-left: auto;
 }
 i.spinner {

@@ -2,7 +2,7 @@ import { spawn } from 'node:child_process'
 import { createHash } from 'node:crypto'
 import { constants, accessSync, existsSync, realpathSync, statSync } from 'node:fs'
 import { lstat, realpath } from 'node:fs/promises'
-import { homedir, tmpdir } from 'node:os'
+import { homedir } from 'node:os'
 import { basename, delimiter, dirname, isAbsolute, join, relative, resolve, sep } from 'node:path'
 import { checkNames, object, list, str, safeFile } from './types.ts'
 import type { Source, Context, Check, Evidence, RecordValue, Lang, Route } from './types.ts'
@@ -19,9 +19,7 @@ const trustedDirs = [
     .map((k) =>
       join(process.env[k]!, k === 'LOCALAPPDATA' ? 'Programs' : '', 'Orca', 'resources', 'bin')
     ),
-  join(homedir(), 'AppData', 'Local', 'agy', 'bin'),
   join(homedir(), '.local', 'bin'),
-  join(homedir(), '.antigravity', 'bin'),
   '/Applications/Orca.app/Contents/Resources/bin',
   '/opt/homebrew/bin',
   '/usr/local/bin',
@@ -130,9 +128,9 @@ export function redact(v: string, n = 450): string {
     .trim()
     .slice(-n)
 }
-export async function cli(cwd: string, args: string[], ms = 25000) {
+export async function cli(cwd: string, args: string[], ms = 25000, signal?: AbortSignal) {
   const exe = binary('orca', cwd)
-  const r = await runFile(exe, [...args, '--json', '--environment', 'local'], cwd, ms)
+  const r = await runFile(exe, [...args, '--json', '--environment', 'local'], cwd, ms, '', signal)
   if (r.cut) throw new Error('RESPONSE_TOO_LARGE')
   let msg: RecordValue
   try {
@@ -140,6 +138,8 @@ export async function cli(cwd: string, args: string[], ms = 25000) {
   } catch {
     throw new Error('BAD_CLI_REPLY')
   }
+  if (args[0] === 'agent' && args[1] === 'wait' && object(msg.result).status === 'timed_out')
+    throw Error('TIMEOUT')
   if (!msg.ok || r.code !== 0) {
     const err = object(msg.error)
     const code = str(err.code, 70)
@@ -163,11 +163,6 @@ export async function discover(s: Source) {
     accountCall(s, ['list']).catch(() => null)
   ])
   return providersFrom(installed, models, account)
-}
-export function cliPlanners(s: Source) {
-  return ['codex', 'claude', 'antigravity'].filter((id) =>
-    binary(id === 'antigravity' ? 'agy' : id, s.path)
-  )
 }
 async function git(cwd: string, args: string[], avoid = cwd) {
   const r = await runFile(
@@ -398,7 +393,7 @@ export async function localSource(w: RecordValue): Promise<Source> {
     selector: id.startsWith('folder:') ? id : 'id:' + id
   }
 }
-export function launchArgs(s: Source, r: Route, prompt: string) {
+export function launchArgs(s: Source, r: Route, prompt?: string) {
   return [
     'agent',
     'launch',
@@ -410,8 +405,7 @@ export function launchArgs(s: Source, r: Route, prompt: string) {
     'chat',
     ...(r.model ? ['--model', r.model] : []),
     ...(r.model && r.effort ? ['--effort', r.effort] : []),
-    '--prompt',
-    prompt
+    ...(prompt ? ['--prompt', prompt] : [])
   ]
 }
 export function receipt(reply: unknown) {
@@ -494,9 +488,6 @@ export async function verify(s: Source, ctx: Context, check: Check, lang: Lang):
       })()
     )
   return (await Promise.all(jobs)).flat()
-}
-export function planDirectory() {
-  return tmpdir()
 }
 export function fromWorkspaceList(x: unknown) {
   return list(object(x).workspaces).map(object).filter(canReadLocal)

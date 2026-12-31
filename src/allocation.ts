@@ -132,7 +132,9 @@ export function chooseAccount(
       continue
     if (row.active && a.unavailable) continue
     const left0 =
-      row.active && a.id === 'antigravity' && m.remaining !== undefined ? m.remaining : row.remaining
+      row.active && a.id === 'antigravity' && row.remaining !== null && m.remaining !== undefined
+        ? m.remaining
+        : row.remaining
     const left = left0 === null ? null : Math.max(0, left0 - (row.held || 0))
     const reserve = floor(p, row.key)
     if (left === null ? p.knownOnly || !row.active || !!pool : left <= reserve) continue
