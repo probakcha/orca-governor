@@ -344,9 +344,15 @@ export async function draft(i: BriefInput, signal?: AbortSignal, ask?: Advisor):
       if (signal?.aborted) throw new Error('ABORTED')
       const code = e instanceof Error ? e.message : ''
       if (
-        ['FOCUS_CHANGED', 'GROUP_CHANGED', 'REVIEW_REQUIRED', 'ABORTED', 'ACCESS', 'CHANGED'].includes(
-          code
-        )
+        [
+          'FOCUS_CHANGED',
+          'GROUP_CHANGED',
+          'REVIEW_REQUIRED',
+          'ABORTED',
+          'ACCESS',
+          'CHANGED',
+          'STALE_RETRY'
+        ].includes(code)
       )
         throw e
       const model = [advisor.name, advisor.model].filter(Boolean).join(' · ')
@@ -389,6 +395,7 @@ export async function draft(i: BriefInput, signal?: AbortSignal, ask?: Advisor):
                       )
                     : [
                           'PROVIDER_BUSY',
+                          'PREFLIGHT_TIMEOUT',
                           'ACCOUNT_CHANGED',
                           'ACCOUNT_UNAVAILABLE',
                           'SWITCH_UNCONFIRMED'

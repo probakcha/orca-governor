@@ -61,6 +61,13 @@ export function executable(candidates: string[], avoid: string) {
   return ''
 }
 export type ProcessResult = { code: number; stdout: string; stderr: string; cut: boolean }
+// Optional for one-shot planners only. Other commands (including the login
+// dialogue) must close normally and always use their original fixed timeout.
+export type ProcessWatch = {
+  output: (chunk: Buffer) => boolean
+  terminal: (snapshot: ProcessResult) => boolean
+  extend: () => number
+}
 export type Dialogue = {
   first: string
   next: (reply: RecordValue) => string | null | undefined
@@ -72,7 +79,8 @@ export function runFile(
   ms = 15000,
   input: string | Dialogue = '',
   signal?: AbortSignal,
-  environment?: NodeJS.ProcessEnv
+  environment?: NodeJS.ProcessEnv,
+  watch?: ProcessWatch
 ): Promise<ProcessResult> {
   if (!file || !isAbsolute(file)) throw new Error('CLI_UNAVAILABLE')
   if (signal?.aborted) throw new Error('ABORTED')
@@ -100,34 +108,62 @@ export function runFile(
     const sizes = [0, 0]
     let cut = false,
       settled = false
-    const done = (err?: string, code = 0) => {
+    let quiet: ReturnType<typeof setTimeout> | undefined
+    const snapshot = (code: number): ProcessResult => ({
+      code,
+      stdout: Buffer.concat(buffers[0]).toString('utf8'),
+      stderr: Buffer.concat(buffers[1]).toString('utf8'),
+      cut
+    })
+    const done = (err?: string, result?: ProcessResult, stop = false) => {
       if (settled) return
       settled = true
       clearTimeout(timer)
+      clearTimeout(quiet)
       signal?.removeEventListener('abort', cancel)
-      if (err) {
-        proc.kill()
-        fail(new Error(err))
-        return
-      }
-      ok({
-        code,
-        stdout: Buffer.concat(buffers[0]).toString('utf8'),
-        stderr: Buffer.concat(buffers[1]).toString('utf8'),
-        cut
-      })
+      if ((err || stop) && proc.exitCode === null && proc.signalCode === null) proc.kill()
+      if (err || !result) fail(new Error(err || 'START_FAILED'))
+      else ok(result)
     }
     const cancel = () => done('ABORTED')
-    const timer = setTimeout(() => done('TIMEOUT'), ms)
+    // A terminal protocol message and an exited process are different things.
+    // Give a normal close (including a nonzero status) precedence. Recheck the
+    // whole buffer after a quiet period, and once more at the deadline.
+    const finishIfReady = () => {
+      if (!watch || settled) return false
+      if (signal?.aborted) {
+        cancel()
+        return true
+      }
+      const result = snapshot(proc.exitCode ?? (proc.signalCode ? 1 : 0))
+      if (!watch.terminal(result)) return false
+      done(undefined, result, true)
+      return true
+    }
+    const deadline = () => {
+      if (settled || finishIfReady()) return
+      const extra = watch?.extend() || 0
+      if (extra > 0) timer = setTimeout(deadline, extra)
+      else done('TIMEOUT')
+    }
+    let timer = setTimeout(deadline, ms)
     signal?.addEventListener('abort', cancel, { once: true })
     for (const [i, stream] of [proc.stdout, proc.stderr].entries())
       stream.on('data', (b: Buffer) => {
+        if (settled) return
         sizes[i] += b.length
         if (sizes[i] <= 2_000_000) buffers[i].push(b)
         else cut = true
+        if (watch && cut) return done('UNCONFIRMED_ANSWER')
+        if (watch && i === 0) {
+          clearTimeout(quiet)
+          if (watch.output(b)) quiet = setTimeout(finishIfReady, 400)
+        }
       })
     proc.on('error', () => done('START_FAILED'))
-    proc.on('close', (c) => done(undefined, c ?? 1))
+    proc.on('close', (c) => {
+      if (!settled) done(undefined, snapshot(c ?? 1))
+    })
     proc.stdin.on('error', () => {})
     if (typeof input === 'string') proc.stdin.end(input)
     else {

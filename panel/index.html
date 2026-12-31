@@ -19,7 +19,7 @@
             stroke-linecap="round"
           />
           <path d="m25.3 6.7-6.8 11.8-6 1 1.2-5.8Z" fill="#49dfb5" /></svg
-          >Governor<span class="version" aria-label="Version 5.0.0">5.0.0</span>
+        >Governor<span class="version" aria-label="Version 5.1.0">5.1.0</span>
       </div>
       <div class="line">
         <button class="bare" id="locale" aria-label="한국어 / English">한국어</button>
@@ -79,7 +79,9 @@
         <p class="muted note" id="hint"></p>
       </div>
       <div id="busy" class="line" role="status" hidden>
-        <i class="spinner"></i><span></span><button class="bare" id="cancel"></button>
+        <i class="spinner"></i>
+        <div><span></span><small id="elapsed" aria-hidden="true"></small></div>
+        <button class="bare" id="cancel"></button>
       </div>
       <section id="transient" hidden></section>
       <section id="work" aria-live="polite"></section>

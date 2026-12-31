@@ -260,7 +260,14 @@ const request = async (name, data, options) => {
       if (['auto', 'plan'].includes(mode)) book.preview = p
       const reply = {
         ok: true,
-        data: { preview: p, trace, refreshUsage: mode === 'ask' || mode === 'enhance' }
+        data: {
+          preview: p,
+          trace,
+          refreshUsage: mode === 'ask' || mode === 'enhance',
+          recovery: last.fail
+            ? { token: 'once', name: 'Claude Code', model: 'fallback-1<img src=x>', effort: 'high' }
+            : undefined
+        }
       }
       if (last.waits) {
         last.reviewSignal = options.signal
@@ -468,11 +475,43 @@ assert.match($('#transient').textContent, /답변 미완료.*Codex.*gpt-example.
 assert.match($('#transient details').textContent, /검토용으로 준비한 파일 2개/)
 assert.doesNotMatch($('#transient').textContent, /참고한 파일/)
 assert.doesNotMatch($('#transient p').textContent, /발견한 검사|2\.1\.0/)
+assert.match($('.retry-offer').textContent, /Claude Code.*fallback-1.*토큰/)
+assert.ok(!$('.retry-offer img'))
+assert.equal(last.draft.retry, undefined)
+const submitted = outbound.filter((n) => n === 'draft').length
+last.fail = false
+await click('[data-action="retry"]')
+assert.equal(last.draft.retry, 'once')
+assert.equal(outbound.filter((n) => n === 'draft').length, submitted + 1)
+assert.ok(!$('.retry-offer'))
+last.fail = true
+await click('#submit')
+assert.ok($('.retry-offer'))
+type('#goal', last.draft.goal + '?')
+assert.ok(!$('.retry-offer'))
 last.fail = false
 last.cancelWait = true
 last.waits = 1
 await click('#submit')
 assert.equal($('#cancel').hidden, false)
+for (const [phase, expected] of [
+  ['preflight', /계정/],
+  ['waiting', /첫 응답/],
+  ['receiving', /수신 중/],
+  ['extended', /대기 연장/],
+  ['validating', /검증 중/]
+]) {
+  planning({
+    workspace: 'abc',
+    phase,
+    name: 'Codex',
+    model: 'gpt-example',
+    effort: 'high',
+    text: 'private'
+  })
+  assert.match($('#busy').textContent, expected)
+  assert.doesNotMatch($('#busy').textContent, /private/)
+}
 $('#cancel').click()
 await wait()
 assert.ok(last.reviewSignal.aborted)
@@ -541,6 +580,11 @@ const update = async (s, val) => {
 const control = (k) => '[data-setting="' + k + '"]'
 const setting = (k) => $(control(k))
 const level = (k) => $('[data-setting="effort"] option[value="' + k + '"]')
+for (const key of ['askCode', 'planCode', 'allowUltra', 'allowPersistent']) {
+  const label = setting(key).closest('label')
+  assert.match(label.querySelector('.token-badge').textContent, /Tokens ↑/)
+}
+assert.equal(setting('knownOnly').closest('label').querySelector('.token-badge'), null)
 assert.equal(setting('allowUltra').checked, false)
 assert.equal(setting('allowPersistent').checked, false)
 assert.equal(setting('planCode').checked, false)

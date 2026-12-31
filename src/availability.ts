@@ -1,3 +1,4 @@
+import type { Activity } from './activity.ts'
 import type { Provider, Route } from './types.ts'
 export type Trouble = 'auth' | 'quota' | 'busy' | 'transport' | 'timeout' | 'invalid'
 type Window = {
@@ -12,6 +13,7 @@ type Candidate = { agent: string; model: string; account?: { key: string } }
 export function problem(e: unknown): Trouble | undefined {
   switch (e instanceof Error ? e.message : e) {
     case 'NO_RUNTIME':
+    case 'PREFLIGHT_TIMEOUT':
     case 'PROVIDER_BUSY':
       return 'busy'
     case 'ACCOUNT_UNAVAILABLE':
@@ -80,7 +82,7 @@ export function unsentAlternative(e: unknown, sent: boolean) {
   return (
     !sent &&
     e instanceof Error &&
-    ['NO_RUNTIME', 'PROVIDER_BUSY', 'ACCOUNT_UNAVAILABLE'].includes(e.message)
+    ['NO_RUNTIME', 'PROVIDER_BUSY', 'PREFLIGHT_TIMEOUT', 'ACCOUNT_UNAVAILABLE'].includes(e.message)
   )
 }
 const keys = (r: Candidate) => [
@@ -88,7 +90,11 @@ const keys = (r: Candidate) => [
   'account:' + r.agent + '/' + (r.account?.key || ''),
   'model:' + r.agent + '/' + r.model
 ]
+const backoffWindow = 10 * 60000
+const timeoutMemory = 60 * 60000
+const timeoutDelay = (fails: number) => Math.min(360000, 120000 * fails)
 export class Availability {
+  private restored = false
   private history = new Map<string, Window>()
   private clock: () => number
   constructor(clock = Date.now) {
@@ -96,13 +102,44 @@ export class Availability {
   }
   private read(k: string) {
     const row = this.history.get(k)
-    if (row && this.clock() - row.last < 10 * 60000) return row
+    if (row && this.clock() - row.last < (row.reason === 'timeout' ? timeoutMemory : backoffWindow))
+      return row
     if (row) this.history.delete(k)
   }
   private set(k: string, row: Window) {
     this.history.delete(k)
     this.history.set(k, row)
     if (this.history.size > 240) this.history.delete(this.history.keys().next().value!)
+  }
+  // A worker reload must not send the next request straight back to a model
+  // that just timed out. Use completion time, never restart an old cooldown.
+  restore(rows: Activity[]) {
+    if (this.restored) return
+    this.restored = true
+    const now = this.clock()
+    const recent = rows
+      .filter(
+        (r) =>
+          r.stage !== 'execute' &&
+          !r.verification &&
+          !!r.model &&
+          (r.outcome === 'timeout' || r.outcome === 'answered') &&
+          r.at + r.ms <= now &&
+          now - (r.at + r.ms) < timeoutMemory
+      )
+      .sort((a, b) => a.at + a.ms - b.at - b.ms)
+    for (const r of recent) {
+      const key = 'model:' + r.agent + '/' + r.model
+      const last = r.at + r.ms
+      const prev = this.read(key)
+      if (prev && prev.last >= last) continue
+      if (r.outcome === 'answered') {
+        this.history.delete(key)
+        continue
+      }
+      const fails = prev?.reason === 'timeout' && last - prev.last < backoffWindow ? prev.fails + 1 : 1
+      this.set(key, { last, until: last + timeoutDelay(fails), fails, ok: 0, reason: 'timeout' })
+    }
   }
   fail(r: Candidate, reason: Trouble) {
     const at = this.clock()
@@ -111,15 +148,17 @@ export class Availability {
         reason === 'busy' || reason === 'transport' ? 0 : reason === 'auth' || reason === 'quota' ? 1 : 2
       ]
     const prev = this.read(key)
-    const fails = prev?.reason === reason ? prev.fails + 1 : 1
+    const fails = prev?.reason === reason && at - prev.last < backoffWindow ? prev.fails + 1 : 1
     const ms =
       reason === 'busy'
         ? 12000
         : reason === 'auth' || reason === 'quota'
           ? 60000
-          : fails >= 3
-            ? Math.min(180000, 30000 * (fails - 1))
-            : 0
+          : reason === 'timeout'
+            ? timeoutDelay(fails)
+            : fails >= 3
+              ? Math.min(180000, 30000 * (fails - 1))
+              : 0
     this.set(key, { ...prev, ok: prev?.ok || 0, fails, reason, until: at + ms, last: at })
   }
   success(r: Route, ms: number) {
@@ -139,7 +178,18 @@ export class Availability {
     const m = rows[2]
     const latency =
       m && m.ok >= 3 && m.latency && this.clock() - m.last < 300000 ? Math.min(2, m.latency / 45000) : 0
-    return Math.min(9, rows.reduce((n, v) => n + (v?.fails || 0) * 2, 0) + latency)
+    // After the short exclusion, prefer a comparable healthy alternative.
+    // The model remains eligible and a successful answer clears the penalty.
+    return Math.min(
+      9,
+      rows.reduce((n, v) => {
+        if (v?.reason === 'timeout')
+          return (
+            n + Math.min(9, 4 + v.fails * 2) * Math.max(0, 1 - (this.clock() - v.last) / timeoutMemory)
+          )
+        return n + (v?.fails || 0) * 2
+      }, 0) + latency
+    )
   }
   // Apply health before account choice, so the next eligible login of the same
   // provider can still win. Never mutate the original catalog.

@@ -36,6 +36,7 @@ export type Activity = {
   rerouted?: Route['rerouted']
   outcome: Outcome
   usage?: Usage
+  reviewRequest?: true
   review?: ReviewStats
   verification?: boolean
   feedback?: 1 | -1
@@ -172,8 +173,9 @@ export function readLedger(value: unknown): Ledger {
   })
   return {
     rows: rows.map((r) => {
-      if (!r.review && !r.verification) return r
+      if (!r.review && !r.verification && r.reviewRequest === undefined) return r
       const next = { ...r }
+      if (r.stage !== 'ask' || r.verification || r.reviewRequest !== true) delete next.reviewRequest
       if (next.stage === 'ask' && next.verification === true && next.id !== next.goal) {
         delete next.feedback
         delete next.review

@@ -55,6 +55,7 @@ let policy = { ...defaults },
   book = {},
   mode = 'auto',
   transient = null,
+  retryToken = '',
   busy = false,
   ready = false,
   epoch = 0,
@@ -136,6 +137,10 @@ function errorText(code) {
       '다른 에이전트가 작업 중이거나 변경 경로가 겹쳐요. 다시 계획하세요.',
       'Another agent or a shared file is active. Re-plan after resolving it.'
     ],
+    STALE_RETRY: [
+      '재시도 기한이 지났거나 자료·모델·설정이 변경되어 보내지 않았어요. 질문을 다시 확인해 주세요.',
+      'The retry expired or its evidence, model or settings changed. Nothing was sent. Review the question again.'
+    ],
     STALE_PLAN: [
       '계획이 만료되었거나 이미 사용됐어요. 새 계획을 확인하세요.',
       'Plan expired or already used. Generate a new plan.'
@@ -205,7 +210,9 @@ function updateControls() {
     .querySelectorAll('button,select,input')
     .forEach((a) => (a.disabled = busy || active()))
   document
-    .querySelectorAll('[data-action="groups"],[data-action="reset"],[data-action="clear"]')
+    .querySelectorAll(
+      '[data-action="groups"],[data-action="reset"],[data-action="clear"],[data-action="retry"]'
+    )
     .forEach((a) => (a.disabled = busy || !ready || !!groupEdit || active()))
   $('goal').readOnly = busy && !!controller
   $('attach').disabled = $('undo').disabled = busy || active()
@@ -354,6 +361,20 @@ function applyPriority() {
     delete policy.priorStrategy
   }
 }
+function tokenBadge(conditional = false) {
+  const label = conditional
+    ? t('AI 재시도 시 토큰 사용량이 늘 수 있습니다', 'An AI retry can use more tokens')
+    : t('토큰 사용량이 늘 수 있습니다', 'May use more tokens')
+  return (
+    '<span class="token-badge" title="' +
+    label +
+    '" aria-label="' +
+    label +
+    '">' +
+    (conditional ? t('재시도 시 ↑', 'Retry ↑') : t('토큰 ↑', 'Tokens ↑')) +
+    '</span>'
+  )
+}
 function renderSettings() {
   if (!snapshot) return
   const sel = (key, label, values, full = false) =>
@@ -399,7 +420,9 @@ function renderSettings() {
         : '<small>' +
           t('현재 선택에서 지원 모델 없음', 'No supported model in this selection') +
           '</small>') +
-      '</span></label>'
+      '</span>' +
+      tokenBadge() +
+      '</label>'
     )
   }
   const advanced = extended.length > 0 || special.includes(policy.effort)
@@ -434,8 +457,8 @@ function renderSettings() {
     extra('persistent', 'allowPersistent', t('장시간 작업 지속', 'Keep working on longer tasks')) +
     '<p class="muted note">' +
     t(
-      '하나라도 켜면 품질 우선입니다. 둘 다 끄면 이전 우선순위로 돌아갑니다. 사용량이 늘 수 있어요.',
-      'Either option sets Quality. Turn both off to restore your previous preference. Usage can increase.'
+      '하나라도 켜면 품질 우선입니다. 작업 위임이나 장시간 실행으로 토큰 사용량이 크게 늘 수 있어요. 둘 다 끄면 이전 우선순위로 돌아갑니다.',
+      'Either option sets Quality. Delegation or longer runs can use many more tokens. Turn both off to restore your previous preference.'
     ) +
     '</p>' +
     (advanced ? effortControl : '') +
@@ -487,15 +510,17 @@ function renderSettings() {
     )
     .join('')
   const testOptions =
-    '<label class="line space"><input type="checkbox" data-setting="autoCheck" ' +
+    '<label class="line space cost-choice"><input type="checkbox" data-setting="autoCheck" ' +
     (policy.autoCheck ? 'checked' : '') +
-    '>' +
-    t('이 작업 공간의 테스트 자동 선택·실행 허용', 'Allow automatic test selection and execution here') +
+    '><span>' +
+    t('테스트 자동 선택·실행 허용', 'Allow automatic local tests') +
+    '</span>' +
+    tokenBadge(true) +
     '</label>' +
     '<p class="muted note">' +
     t(
-      '프로젝트 코드를 실행합니다. 신뢰하는 작업 공간에서만 허용하세요.',
-      'Runs project code. Enable only in a trusted workspace.'
+      '신뢰하는 작업 공간에서만 켜세요. 검사는 로컬에서 실행하며, 실패 후 AI가 수정을 재시도할 때 토큰을 더 씁니다.',
+      'Runs project code locally. Enable only in a trusted workspace. An AI retry after a failed test uses more tokens.'
     ) +
     '</p>'
   const verify =
@@ -518,20 +543,24 @@ function renderSettings() {
     '</span>' +
     button('groups', t('계정 관리', 'Manage accounts')) +
     '</div>' +
-    '<label class="line space"><input type="checkbox" data-setting="askCode" ' +
+    '<label class="line space cost-choice"><input type="checkbox" data-setting="askCode" ' +
     (policy.askCode ? 'checked' : '') +
-    '>' +
-    t('질문할 때 관련 코드와 문서 일부 포함', 'Include relevant code and documents in Ask') +
+    '><span>' +
+    t('질문에 코드·문서 일부 포함', 'Include excerpts in Ask') +
+    '</span>' +
+    tokenBadge() +
     '</label>' +
-    '<label class="line space"><input type="checkbox" data-setting="planCode" ' +
+    '<label class="line space cost-choice"><input type="checkbox" data-setting="planCode" ' +
     (policy.planCode ? 'checked' : '') +
-    '>' +
-    t('프롬프트 향상과 계획에도 코드 일부 보내기', 'Share excerpts for Enhance and planning') +
+    '><span>' +
+    t('프롬프트 향상·계획에 코드 일부 포함', 'Include excerpts in Enhance and planning') +
+    '</span>' +
+    tokenBadge() +
     '</label>' +
     '<p class="muted note">' +
     t(
-      '켜면 자동 실행을 포함해 계획 도우미에 관련 파일 최대 7개의 일부를 보냅니다.',
-      'Sends excerpts from up to 7 relevant files, including in Auto.'
+      '켜면 도우미에게 최대 7개 파일의 일부를 보내 입력 토큰이 늘 수 있어요. 계획 설정은 자동 실행에도 적용됩니다.',
+      'Sending excerpts from up to 7 files can increase input tokens. The planning option also applies to Auto.'
     ) +
     '</p>' +
     testOptions +
@@ -790,6 +819,7 @@ function renderInventory() {
     )
 }
 function beginGroups() {
+  dropRetry()
   groupEdit = JSON.parse(JSON.stringify(snapshot.groups || emptyGroups()))
   $('settings').hidden = true
   $('options').setAttribute('aria-expanded', 'false')
@@ -1311,7 +1341,9 @@ function reviewDetails(p, trace) {
       ? [
           t('로컬 검토 ' + trace.analyzed + '개', trace.analyzed + ' files reviewed locally'),
           t('전달 ' + checked + '개', checked + ' sent'),
-          t('AI ' + (trace.recheck ? 2 : 1) + '회', trace.recheck ? '2 calls' : '1 call')
+          trace.retried
+            ? t('재시도 포함 AI 2회', '2 calls with retry')
+            : t('AI ' + (trace.recheck ? 2 : 1) + '회', trace.recheck ? '2 calls' : '1 call')
         ].join(' · ')
       : ''
   const summary =
@@ -1362,7 +1394,36 @@ function reviewDetails(p, trace) {
         : '')
   )
 }
-function showExtra(type, text, details = '') {
+function dropRetry() {
+  retryToken = ''
+  $('transient').querySelector('.retry-offer')?.remove()
+}
+function retryOption(offer, hasFiles) {
+  if (!offer?.token || !offer.model) return ''
+  retryToken = offer.token
+  const target = [offer.name, offer.model, offer.effort].filter(Boolean).map(esc).join(' · ')
+  return (
+    '<div class="retry-offer"><b>' +
+    target +
+    '</b><p class="note">' +
+    t('이전 요청에도 토큰이 사용됐을 수 있어요. ', 'The earlier request may already count. ') +
+    (hasFiles
+      ? t(
+          '재시도하면 같은 질문과 파일 일부를 이 모델에 보내 토큰을 더 씁니다.',
+          'Retrying sends the same question and excerpts to this model and uses more tokens.'
+        )
+      : t(
+          '재시도하면 같은 질문을 이 모델에 보내 토큰을 더 씁니다.',
+          'Retrying sends your question to this model and uses more tokens.'
+        )) +
+    '</p>' +
+    button('retry', t('다른 모델로 다시 질문', 'Retry with this model')) +
+    '</div>'
+  )
+}
+function showExtra(type, text, details = '', offer, hasFiles = false) {
+  dropRetry()
+  if (offer) details = retryOption(offer, hasFiles) + details
   $('transient').hidden = !text && !details
   $('transient').innerHTML =
     text || details
@@ -1372,6 +1433,7 @@ function showExtra(type, text, details = '') {
 function setBusy(text = '', cancel = false) {
   busy = !!text
   $('busy').hidden = !busy
+  if (!cancel) $('elapsed').textContent = ''
   $('busy').querySelector('span').textContent = text
   $('cancel').hidden = !cancel
   updateControls()
@@ -1389,6 +1451,7 @@ async function handle(fn) {
   }
 }
 async function refresh(fresh = false) {
+  dropRetry()
   const id = ++epoch
   error()
   ready = false
@@ -1485,23 +1548,31 @@ async function updatePlannerUsage() {
 async function awaitDraft(payload, id) {
   const signal = controller.signal
   const started = Date.now()
-  let reply = await request(
-    'draft',
-    { lang, policy, groupRevision: snapshot.groups?.revision || '', ...payload },
-    signal
-  )
-  // A continuation carries no question or policy, so a slow response can never
-  // trigger another model call. Losing the worker ends this request.
-  while (reply?.pending) {
+  const tick = () => {
     if (id !== epoch || signal.aborted) return
-    const seconds = Math.max(1, Math.round((Date.now() - started) / 1000))
-    const status = $('busy').querySelector('span')
-    status.textContent =
-      status.textContent.replace(/ · \d+(?:초|s)$/, '') + ' · ' + seconds + t('초', 's')
-    reply = await request('draftWait', { ticket: reply.pending }, signal)
+    const seconds = Math.max(1, Math.floor((Date.now() - started) / 1000))
+    $('elapsed').textContent = ' · ' + seconds + t('초', 's')
   }
-  if (id !== epoch || signal.aborted) return
-  return reply
+  const clock = setInterval(tick, 1000)
+  try {
+    let reply = await request(
+      'draft',
+      { lang, policy, groupRevision: snapshot.groups?.revision || '', ...payload },
+      signal
+    )
+    // A continuation carries no question or policy, so a slow response can never
+    // trigger another model call. Losing the worker ends this request.
+    while (reply?.pending) {
+      if (id !== epoch || signal.aborted) return
+      tick()
+      reply = await request('draftWait', { ticket: reply.pending }, signal)
+    }
+    if (id !== epoch || signal.aborted) return
+    return reply
+  } finally {
+    clearInterval(clock)
+    if (id === epoch) $('elapsed').textContent = ''
+  }
 }
 async function analyze(filters) {
   if (busy || groupEdit || active() || !ready) return
@@ -1519,7 +1590,7 @@ async function analyze(filters) {
     }
   }
 }
-async function compose(type) {
+async function compose(type, retry) {
   const goal = effectiveGoal()
   if (goal.length < 2 || goal.length > 6000) throw new Error('INVALID_GOAL')
   const id = epoch
@@ -1531,7 +1602,7 @@ async function compose(type) {
       : t('요청을 분석하고 있어요', 'Analyzing the request'),
     true
   )
-  const reply = await awaitDraft({ mode: type, goal }, id)
+  const reply = await awaitDraft({ mode: type, goal, ...(retry ? { retry } : {}) }, id)
   if (!reply) return
   insights.invalidate()
   const { preview: p, trace, providers, refreshUsage } = reply
@@ -1547,7 +1618,9 @@ async function compose(type) {
       p.context.choices?.length
         ? t('어느 프로젝트를 살펴볼까요?', 'Which project should I review?')
         : p.plan.note || p.plan.answer,
-      reviewDetails(p, trace) + usageLink(p)
+      reviewDetails(p, trace) + usageLink(p),
+      p.plan.note && !retry && reply.recovery,
+      !!trace?.files?.length
     )
     return
   }
@@ -1648,6 +1721,7 @@ async function exportFile(r) {
 }
 
 async function savePolicy() {
+  dropRetry()
   applyPriority()
   await bridge.storage.set('prefs.' + snapshot.workspace.id, policy)
   renderBase()
@@ -1670,6 +1744,10 @@ async function action(a) {
       }
       break
     }
+    case 'retry':
+      if (retryToken && mode === 'ask' && ready && !groupEdit && !active())
+        await compose('ask', retryToken)
+      break
     case 'dismiss':
       showExtra()
       break
@@ -1723,6 +1801,7 @@ async function action(a) {
       await runPreview(book.preview, true)
       break
     case 'again':
+      dropRetry()
       $('goal').value = book.run.preview.plan.goal
       undo = ''
       $('goal').focus()
@@ -1770,12 +1849,16 @@ document.addEventListener('click', (event) => {
   if (a === 'stop' && busy) void action(a).catch(error)
   else if (a) void handle(() => action(a))
   else if (btn.dataset.mode) {
+    if (mode !== btn.dataset.mode) dropRetry()
     mode = btn.dataset.mode
     if (mode !== 'ask' && $('transient').querySelector('[data-project]')) showExtra()
     renderBase()
   }
 })
-$('goal').addEventListener('input', updateControls)
+$('goal').addEventListener('input', () => {
+  dropRetry()
+  updateControls()
+})
 $('goal').addEventListener('keydown', (ev) => {
   if ((ev.ctrlKey || ev.metaKey) && ev.key === 'Enter' && !ev.isComposing) {
     ev.preventDefault()
@@ -1793,6 +1876,7 @@ $('undo').onclick = () => {
 $('submit').onclick = () => handle(() => compose(mode))
 $('cancel').onclick = () => controller?.abort()
 $('locale').onclick = () => {
+  dropRetry()
   lang = t('en', 'ko')
   renderBase()
   void bridge.storage.set('language', lang).catch(error)
@@ -1808,6 +1892,7 @@ $('source').onchange = () =>
     if (f.size > 24000 || !/\.(md|txt)$/i.test(f.name)) throw new Error('TOO_LARGE')
     const goal = [$('goal').value, (await f.text()).trim()].filter(Boolean).join('\n')
     if (goal.length > 6000) throw new Error('TOO_LARGE')
+    dropRetry()
     $('goal').value = goal
     updateControls()
   })
@@ -1840,8 +1925,16 @@ $('settings').onchange = (e) =>
   })
 bridge.plugin.on('governor.planner', (event) => {
   if (!controller || controller.signal.aborted || event.workspace !== snapshot?.workspace.id) return
+  const phases = {
+    preflight: t('계정·한도 확인 중', 'Checking account and quota'),
+    waiting: t('첫 응답 대기 중', 'Waiting for a reply'),
+    receiving: t('답변 수신 중', 'Receiving answer'),
+    extended: t('답변 수신 중 · 대기 연장', 'Still receiving · wait extended'),
+    validating: t('답변 검증 중', 'Checking the answer')
+  }
   $('busy').querySelector('span').textContent = [
-    event.checking ? t('추가 근거 확인 중', 'Checking new evidence') : t('계획 도우미', 'Planner'),
+    event.checking && t('추가 근거 확인 중', 'Checking new evidence'),
+    phases[event.phase] || t('계획 도우미', 'Planner'),
     event.name,
     event.model,
     event.effort

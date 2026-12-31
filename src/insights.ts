@@ -65,7 +65,7 @@ export function totals(rows: Activity[]) {
   const reviews = rows.filter((r) => !!r.review && !r.verification)
   const checks = rows.filter((r) => r.verification)
   const checkTokens = checks.filter(measured)
-  const reviewCalls = [...reviews, ...checks]
+  const reviewCalls = rows.filter((r) => reviewTask(r) || r.verification)
   const grounded = sum(reviews.map((r) => r.review!.grounded))
   const cited = reviews.filter(
     (r) =>
@@ -173,8 +173,9 @@ function reportedEffort(r: Activity) {
 function modelKey(r: Activity) {
   return JSON.stringify([r.agent, attribution(r), reportedEffort(r), !!r.usage?.mixed])
 }
+const reviewTask = (r: Activity) => !!r.review || r.reviewRequest === true
 const cohort = (r: Activity) =>
-  JSON.stringify([r.area, roleFor(r.stage), r.kind, r.depth, !!r.review, !!r.verification])
+  JSON.stringify([r.area, roleFor(r.stage), r.kind, r.depth, reviewTask(r), !!r.verification])
 export function performance(rows: Activity[]) {
   return groupBy(rows, (r) => JSON.stringify([cohort(r), modelKey(r)]))
     .map((group) => {
@@ -184,6 +185,7 @@ export function performance(rows: Activity[]) {
         role: roleFor(r.stage),
         kind: r.kind,
         depth: r.depth,
+        reviewTask: reviewTask(r),
         agent: r.agent,
         model: attribution(r),
         effort: reportedEffort(r),
@@ -227,7 +229,7 @@ export function adjustment(all: Experience, target: Rank, strategy: Policy) {
       r.kind === target.kind &&
       r.depth === target.depth &&
       r.role === target.role &&
-      !!target.review === !!r.reviews &&
+      !!target.review === r.reviewTask &&
       !r.rechecks &&
       r.calls >= minSamples
   )

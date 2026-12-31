@@ -160,6 +160,8 @@ test('model and reasoning use supported flags, with no question, excerpt or logi
       const settings = JSON.parse(args[args.indexOf('--settings') + 1])
       assert.equal(settings.allowNonWorkspaceAccess, false)
       assert.ok(settings.permissions.deny.includes('read_file(*)'))
+      assert.ok(settings.permissions.deny.includes('command(*)'))
+      assert.ok(!settings.permissions.deny.includes('unsandboxed(*)'))
     }
     assert.equal(
       backgroundRequest({ ...selected, effort: '' }, message).args.includes('--effort'),
@@ -291,6 +293,45 @@ test('failure before identity verification never implies the model received the 
   }
   await assert.rejects(h.start(), /ACCOUNT_UNAVAILABLE/)
   assert.equal(probes, 1)
+})
+test('A failed account probe does not mark a request as sent or start the model', async () => {
+  const h = harness()
+  let sent = false
+  h.port.sent = () => {
+    sent = true
+  }
+  h.port.account = async () => {
+    throw Error('TIMEOUT')
+  }
+  await assert.rejects(h.start(), /PREFLIGHT_TIMEOUT/)
+  assert.equal(sent, false)
+  assert.equal(h.calls.length, 0)
+})
+test('The actual planner only emits progress labels and preserves the original invocation', async () => {
+  const h = harness()
+  const run = h.port.run!
+  const labels: string[] = []
+  h.port.progress = (step) => labels.push(step)
+  h.port.sent = () => labels.push('sent')
+  h.port.run = async (...args) => {
+    const result = await run(...args)
+    const watch = args[7]
+    if (args[1][0] === 'login') assert(!watch)
+    else {
+      assert(watch)
+      watch.output(
+        Buffer.from(
+          JSON.stringify({ event: 'step_update', step_update: { text_delta: 'private' } }) + '\n'
+        )
+      )
+      watch.output(Buffer.from(agySuccess.stdout))
+      assert(watch.terminal(result))
+    }
+    return result
+  }
+  assert.equal(await h.start(), 'OK')
+  assert.deepEqual(labels, ['sent', 'waiting', 'receiving', 'validating'])
+  assert.equal(h.calls.length, 2)
 })
 test('only verified final output is accepted, never a partial answer or a tool operation', async () => {
   const done = { type: 'turn.completed' }

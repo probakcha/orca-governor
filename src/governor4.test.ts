@@ -405,14 +405,15 @@ test('Temporary outages affect the specific account, model or provider and autom
   const i = input()
   const first = plannerRoute({ ...i, health })!
   assert.ok(first)
-  for (let count = 0; count < 2; count++) health.fail(first, 'timeout')
-  assert.ok(health.penalty(first) > 0)
-  assert.equal(health.delay(first), 0)
   health.fail(first, 'timeout')
-  assert.equal(health.delay(first), 60000)
+  assert.ok(health.penalty(first) > 0)
+  assert.equal(health.delay(first), 120000)
+  assert.equal(plannerRoute({ ...i, health }), null)
+  health.fail(first, 'timeout')
+  assert.equal(health.delay(first), 240000)
   assert.equal(plannerRoute({ ...i, health }), null)
   assert.ok(plannerRoute(i))
-  now += 60001
+  now += 240001
   assert.ok(plannerRoute({ ...i, health }))
   health.success(first, 1300)
   assert.equal(health.penalty(first), 0)

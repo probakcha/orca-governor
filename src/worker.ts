@@ -2,6 +2,7 @@ import type { JsonValue, OrcaWorkerApi } from 'orca/worker'
 import { isDeepStrictEqual } from 'node:util'
 import { createHash, randomUUID } from 'node:crypto'
 import { specialEffort, active, initialBook, list, object, str, preferences } from './types.ts'
+import { RetryOffers, requestDigest, retryCatalog, verifyRetry } from './recovery.ts'
 import { Availability, askAvailable } from './availability.ts'
 import { planningReview, verifyMaterial } from './material.ts'
 import { canRun } from './allocation.ts'
@@ -25,7 +26,8 @@ import { targetedCheck, applyCheck, renderReview } from './findings.ts'
 import type { Recheck } from './findings.ts'
 import { ranges } from './evidence.ts'
 import { reviewFor, reviewTrace, plainAnswer } from './review.ts'
-import { plannerRoute, planningPolicy, canPlan, kindFor, recheckRoute } from './router.ts'
+import { plannerRoute, planningPolicy, canPlan, plannerKind, recheckRoute } from './router.ts'
+import type { PlannerPhase } from './planner-watch.ts'
 import { askOrca } from './orca-planner.ts'
 import { PlannerJobs } from './planner-jobs.ts'
 import { plannerFiles } from './planner-runtime.ts'
@@ -68,6 +70,7 @@ const projectOf = (s: Source) => s.project || fingerprint(s)
 let timer: ReturnType<typeof setTimeout> | undefined
 let alive = false
 const plannerJobs = new PlannerJobs()
+const retries = new RetryOffers()
 
 export default function activate(orca: OrcaWorkerApi) {
   alive = true
@@ -548,6 +551,10 @@ export default function activate(orca: OrcaWorkerApi) {
     return guard(s, async () => {
       const b = await load(s)
       if (b.run && active(b.run.phase)) throw new Error('ALREADY_ACTIVE')
+      const key = fingerprint(s)
+      if (x.retry !== undefined && (mode !== 'ask' || analyze)) throw Error('STALE_RETRY')
+      const retry = x.retry === undefined ? undefined : retries.take(key, panel, x.retry)
+      if (!analyze) retries.clear(key)
       const [context, providers, config] = await Promise.all([
         port.context(s, goal, mode === 'ask', signal),
         !needsWriter && policy.planner === 'local' ? [] : getProviders(s, policy.planner !== 'local'),
@@ -558,16 +565,16 @@ export default function activate(orca: OrcaWorkerApi) {
       const group = selection(config)
       if (group) policy.pool = group
       if (needsWriter) await checkConsent(s, policy)
-      const key = fingerprint(s)
-      const learned = await journal.learn(key, context.root)
+      const health = plannerHealth(key)
+      const learned = await journal.learn(key, context.root, health)
       const aggregate = analyze
         ? reportData((await journal.read(key)).rows, period(x.days), x.kind, x.role)
         : []
       if (analyze && !aggregate.length) throw Error('NO_INSIGHTS')
       const analysisPrompt = analyze ? reportPrompt(aggregate, lang) : ''
       const files = await plannerFiles(s, providers, policy.planner, policy.blocked)
-      const planningProviders = providers.filter((p) => files.has(p.id))
-      const health = plannerHealth(key)
+      const eligible = providers.filter((p) => files.has(p.id))
+      const planningProviders = retry ? retryCatalog(eligible, retry.target) : eligible
       const planner = plannerRoute({
         health,
         goal,
@@ -578,6 +585,7 @@ export default function activate(orca: OrcaWorkerApi) {
         stats: b.stats,
         experience: learned
       })
+      if (retry && (!planner || planner.remaining === null)) throw Error('STALE_RETRY')
       if (analyze && !planner) throw Error('NO_ANALYST')
       const digest = analyze
         ? createHash('sha256')
@@ -674,9 +682,14 @@ export default function activate(orca: OrcaWorkerApi) {
         if (editing.has(projectOf(s))) throw Error('GROUP_CHANGED')
         await focused(key)
         checkPolicy(policy, await groups(s))
-        if (reading?.review.enabled) {
+        if (reading?.review.enabled || retry) {
           const live = object(await orca.storage.get('prefs.' + key))
-          if (mode === 'ask' ? live.askCode === false : live.planCode !== true)
+          if (retry && !isDeepStrictEqual(preferences(live), preferences(policy)))
+            throw Error('STALE_RETRY')
+          if (
+            reading?.review.enabled &&
+            (mode === 'ask' ? live.askCode === false : live.planCode !== true)
+          )
             throw Error('REVIEW_REQUIRED')
         }
       }
@@ -687,6 +700,8 @@ export default function activate(orca: OrcaWorkerApi) {
       const attempt: Attempt = {},
         second: Attempt = {}
       let preview: Preview | undefined
+      let firstRoute: Route | undefined
+      let firstDigest = ''
       const send = async (
         source: Source,
         route: Route,
@@ -697,17 +712,31 @@ export default function activate(orca: OrcaWorkerApi) {
         await safe()
         if (!route.account) throw Error('ACCOUNT_UNAVAILABLE')
         const account = route.account
-        orca.panels.post(
-          'governor.planner',
-          {
-            workspace: key,
-            name: route.name,
-            checking: !!check,
-            model: route.model,
-            effort: route.effort
-          },
-          { panel }
-        )
+        if (!check && mode === 'ask' && !analyze) {
+          firstRoute = route
+          firstDigest = requestDigest(prompt, policy)
+          if (retry) verifyRetry(retry, route, firstDigest)
+        }
+        const progress = (phase: PlannerPhase) => {
+          if (signal.aborted || !alive) return
+          try {
+            orca.panels.post(
+              'governor.planner',
+              {
+                workspace: key,
+                name: route.name,
+                phase,
+                checking: !!check,
+                model: route.model,
+                effort: route.effort
+              },
+              { panel }
+            )
+          } catch {
+            // A closed panel cannot invalidate a send receipt or interrupt a stream callback.
+          }
+        }
+        progress('preflight')
         attempted = true
         // Hold quota for other workspaces while Orca processes this request.
         // The login lease covers verification and spawning the bound process.
@@ -722,17 +751,22 @@ export default function activate(orca: OrcaWorkerApi) {
           const reply = await askOrca(
             {
               file: files.get(route.agent) || '',
+              progress,
               sent: () => {
                 const id = randomUUID()
                 call.row = {
                   id,
-                  goal: check ? attempt.row!.id : id,
+                  goal: check ? attempt.row!.id : retry?.goal || id,
+                  ...(retry ? { attempt: 2 } : {}),
                   ...(check ? { verification: true } : {}),
                   at: Date.now(),
                   ms: 0,
                   stage: analyze ? 'insight' : mode,
                   topic: analyze ? 'insight' : topicFor(goal),
-                  kind: analyze ? 'analysis' : kindFor(goal),
+                  kind: analyze ? 'analysis' : plannerKind(goal, mode),
+                  ...(mode === 'ask' && !check && reading?.review.evidence && reading.review.files.length
+                    ? { reviewRequest: true as const }
+                    : {}),
                   area: areaKey(params.context.root),
                   ...who(route),
                   outcome: 'failed'
@@ -762,7 +796,8 @@ export default function activate(orca: OrcaWorkerApi) {
                   send
                 ),
               beforeSend: async () => {
-                const liveProviders = await getProviders(s, true)
+                const freshProviders = await getProviders(s, true)
+                const liveProviders = retry ? retryCatalog(freshProviders, retry.target) : freshProviders
                 if (check) {
                   const live = preferences(await orca.storage.get('prefs.' + key))
                   const original = preview?.plan.plannerRoute
@@ -816,16 +851,18 @@ export default function activate(orca: OrcaWorkerApi) {
                 sent: () => !!attempt.row,
                 switched: () => switched,
                 aborted: () => !alive || signal.aborted,
-                alternative: analyze
-                  ? undefined
-                  : async (first) => {
-                      await safe()
-                      const updated = await getProviders(s, true)
-                      const eligible = updated.filter(
-                        (a) => files.has(a.id) && (!reading?.review.files.length || a.id === first.agent)
-                      )
-                      return plannerRoute({ ...params, providers: eligible, health })
-                    },
+                alternative:
+                  analyze || retry
+                    ? undefined
+                    : async (first) => {
+                        await safe()
+                        const updated = await getProviders(s, true)
+                        const eligible = updated.filter(
+                          (a) =>
+                            files.has(a.id) && (!reading?.review.files.length || a.id === first.agent)
+                        )
+                        return plannerRoute({ ...params, providers: eligible, health })
+                      },
                 send: (route) => send(source, route, prompt, attempt)
               })
             )
@@ -834,6 +871,7 @@ export default function activate(orca: OrcaWorkerApi) {
         const original = preview.plan.plannerRoute
         if (
           mode === 'ask' &&
+          !retry &&
           review?.evidence &&
           assessment &&
           attempt.row &&
@@ -893,8 +931,8 @@ export default function activate(orca: OrcaWorkerApi) {
               row.outcome = 'answered'
               health.success(preview.plan.plannerRoute, row.ms)
             } else if (received && planner) health.fail(preview.plan.plannerRoute || planner, 'invalid')
-            preview.plan.traceId = row.id
-            if (row.usage?.total && (!second.row || second.row.usage?.total))
+            preview.plan.traceId = row.goal
+            if (!retry && row.usage?.total && (!second.row || second.row.usage?.total))
               preview.plan.measuredTokens = row.usage.total + (second.row?.usage?.total || 0)
           }
           await journal.remember(key, row)
@@ -944,7 +982,28 @@ export default function activate(orca: OrcaWorkerApi) {
       checkPolicy(policy, await groups(s))
       await focused(fingerprint(s))
       if (!needsWriter) {
-        return { preview: p, trace: reading && reviewTrace(reading.review), refreshUsage: attempted }
+        const recovery =
+          !retry &&
+          firstRoute &&
+          p.plan.note &&
+          (attempt.row?.outcome === 'timeout' || attempt.row?.outcome === 'unconfirmed')
+            ? retries.offer(
+                key,
+                panel,
+                { digest: firstDigest, route: firstRoute, goal: attempt.row.id },
+                {
+                  ...params,
+                  providers: planningProviders,
+                  health
+                }
+              )
+            : undefined
+        return {
+          preview: p,
+          trace: reading && { ...reviewTrace(reading.review), retried: !!retry && !!attempt.row },
+          refreshUsage: attempted,
+          recovery
+        }
       }
       const live = attempted ? cache.get(key)?.data : undefined
       await port.verifyPolicy?.(s, p)
@@ -997,6 +1056,7 @@ export default function activate(orca: OrcaWorkerApi) {
       if (b.run && active(b.run.phase)) throw new Error('ALREADY_ACTIVE')
       if (x.history === true) {
         availability.delete(fingerprint(s))
+        retries.clear(fingerprint(s))
         advice.delete(fingerprint(s))
         recaps.delete(fingerprint(s))
         await journal.forget(fingerprint(s))
@@ -1037,5 +1097,6 @@ export function deactivate() {
   advice.clear()
   claims.clear()
   availability.clear()
+  retries.clear()
   editing.clear()
 }

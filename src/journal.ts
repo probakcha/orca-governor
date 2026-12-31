@@ -1,5 +1,6 @@
 import type { JsonValue, OrcaWorkerApi } from 'orca/worker'
 import { areaKey, compact, label, ledgerKey, putActivity, readLedger } from './activity.ts'
+import type { Availability } from './availability.ts'
 import type { Activity, Ledger } from './activity.ts'
 import { sessionUsage } from './meter.ts'
 import { dashboard, experience, period } from './insights.ts'
@@ -35,9 +36,11 @@ export class Journal {
     await this.storage.delete(ledgerKey(key))
     this.warnings.delete(key)
   }
-  async learn(key: string, root?: string) {
+  async learn(key: string, root?: string, health?: Availability) {
     try {
-      return experience((await this.read(key)).rows, areaKey(root))
+      const { rows } = await this.read(key)
+      health?.restore(rows)
+      return experience(rows, areaKey(root))
     } catch {
       return []
     }

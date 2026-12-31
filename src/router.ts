@@ -91,6 +91,8 @@ export function providersFrom(
       }
     })
 }
+const lightModel = (id: string) =>
+  /(?:^|[^a-z0-9])(?:mini|flash|haiku|luna|lite|nano|hydrogen|fast)(?:$|[^a-z0-9])/i.test(id)
 const tiers = standardEfforts
 function level(model: Model, target: number, requested: string): string {
   if (requested) return model.efforts.includes(requested) ? requested : ''
@@ -163,6 +165,15 @@ export function complexity(kind: Kind, goal: string, risk: boolean): number {
   if (kind === 'docs' || /오타|typo|색상만/i.test(goal)) return 1
   return 2
 }
+export function plannerKind(goal: string, mode: Mode): Kind {
+  const kind = kindFor(goal)
+  return mode === 'ask' &&
+    isReview(goal) &&
+    kind === 'build' &&
+    complexity(kind, goal, risky(goal)) === 2
+    ? 'analysis'
+    : kind
+}
 export type RouteInput = {
   goal: string
   original?: string
@@ -185,8 +196,22 @@ export function routeFor(x: RouteInput): Route | null {
   const p = { ...x.policy, strategy: effectiveStrategy(x.policy) }
   const choices: { score: number; route: Route }[] = []
   let raw = complexity(kind, x.goal, x.risk)
+  // An ordinary read-only review benefits from a strong model at high effort.
+  // Reserve the next tier for risky, multi-module or explicitly deep reviews.
+  const review = x.planning === 'ask' && isReview(x.goal)
+  const deep =
+    review &&
+    /심층|전수|정밀|깊이|깊게|철저|최대\s*추론|상세.{0,6}(?:검토|분석)|\b(?:deep(?:ly)?|exhaustive|in[- ]depth|thorough(?:ly)?|xhigh|max(?:imum)? effort)\b/i.test(
+      requestedWork(x.goal)
+    )
+  const ordinaryReview =
+    review && !deep && raw <= 2 && !/설계|의존성|분산|design|dependencies|distributed/i.test(x.goal)
+  if (deep) raw = Math.max(raw, 3)
   if (x.planning && raw === 2) {
-    if (/코드\s*(검토|리뷰)|개선.{0,10}보완|설계|code review|trade.?offs?|system design/i.test(x.goal))
+    if (
+      review ||
+      /코드\s*(검토|리뷰)|개선.{0,10}보완|설계|code review|trade.?offs?|system design/i.test(x.goal)
+    )
       raw = 3
     else if (
       x.planning === 'ask' &&
@@ -197,7 +222,7 @@ export function routeFor(x: RouteInput): Route | null {
   }
   const prev = tiers.indexOf(x.retry?.effort || '')
   const target = Math.min(
-    4,
+    ordinaryReview ? 3 : 4,
     Math.max(
       x.risk ? 3 : 1,
       raw + (p.strategy === 'quality' ? 1 : p.strategy === 'economy' ? -1 : 0),
@@ -280,8 +305,7 @@ export function routeFor(x: RouteInput): Route | null {
       if (special && (!account || quota == null || quota - account.reserve < account.estimate.cost))
         continue
       const n = m.id.toLowerCase()
-      const light =
-        /(?:^|[^a-z0-9])(?:mini|flash|haiku|luna|lite|nano|hydrogen|fast)(?:$|[^a-z0-9])/.test(n)
+      const light = lightModel(n)
       const strong = /opus|astra|pro\b|gpt-\d+(\.\d+)?$|neon|o[134]\b/.test(n)
       let score =
         -pressure -
@@ -435,7 +459,7 @@ export function plannerRoute(
   if (x.policy.planner === 'local') return null
   return routeFor({
     ...x,
-    kind: kindFor(x.goal),
+    kind: plannerKind(x.goal, x.mode),
     risk: risky(x.goal),
     policy: planningPolicy(x.policy),
     planning: x.mode
@@ -477,12 +501,13 @@ export function recheckRoute(
   const models = provider.models.filter(
     (m) =>
       m.efforts.some((e) => /^(?:high|xhigh|max)$/.test(e)) &&
-      !/(?:mini|flash|haiku|lite|nano|hydrogen|fast|luna|orchestrator)/i.test(m.id)
+      !lightModel(m.id) &&
+      !/orchestrator/i.test(m.id)
   )
   if (!models.length) return null
   const route = plannerRoute({
     mode: 'ask',
-    goal: 'Code review of an uncertain high-impact condition',
+    goal: 'Deep code review of an uncertain high-impact condition',
     lang,
     providers: [{ ...provider, accounts: [account], models }],
     policy: { ...p, knownOnly: true },

@@ -625,9 +625,30 @@ details[open] > summary:after {
   font-size: 11.5px;
   color: var(--sub);
 }
+.token-badge {
+  flex: none;
+  margin-inline-start: auto;
+  padding: 1px 6px;
+  color: var(--warm);
+  background-color: color-mix(in srgb, var(--warm) 10%, transparent);
+  border-radius: 5px;
+  font-size: 11px;
+  line-height: 1.55;
+  white-space: nowrap;
+  font-weight: 600;
+}
+#settings .cost-choice,
+.extended .extended-choice {
+  align-items: flex-start;
+  gap: 5px;
+}
+#settings .cost-choice > span:first-of-type,
+.extended-choice > span:first-of-type {
+  min-width: 0;
+  flex: 1;
+}
 .extended .extended-choice {
   margin: 4px 0 8px;
-  align-items: flex-start;
 }
 .extended-choice span {
   min-width: 0;
@@ -836,15 +857,31 @@ meter,
   margin: 15px 0;
   gap: 9px;
 }
-#busy span {
+#busy > div {
   min-width: 0;
   overflow-wrap: anywhere;
+}
+#elapsed {
+  white-space: nowrap;
+  font-variant-numeric: tabular-nums;
+}
+.retry-offer {
+  margin: 12px 0;
+  padding-top: 10px;
+  border-top: 1px solid var(--line);
+  font-size: 12px;
+  overflow-wrap: anywhere;
+}
+.retry-offer .note {
+  color: var(--warm);
+  margin: 4px 0 9px;
 }
 #busy button {
   flex-shrink: 0;
   margin-left: auto;
 }
 i.spinner {
+  flex-shrink: 0;
   border-radius: 50%;
   width: 13px;
   height: 13px;

@@ -4,6 +4,8 @@ import { join } from 'node:path'
 import { inFolder, runFile } from './local.ts'
 import type { ProcessResult } from './local.ts'
 import { selectedLogin, verifyLogin } from './planner-runtime.ts'
+import { responseWatch } from './planner-watch.ts'
+import type { PlannerPhase } from './planner-watch.ts'
 import { providerUsage } from './meter.ts'
 import type { Usage } from './meter.ts'
 import { list, object, safeModel } from './types.ts'
@@ -16,6 +18,7 @@ export type PlannerPort = {
   beforeSend: () => Promise<void>
   run?: typeof runFile
   sent?: () => void
+  progress?: (phase: PlannerPhase) => void
   usage?: (value: Usage) => void
 }
 
@@ -79,15 +82,9 @@ export function backgroundRequest(route: Route, prompt: string) {
         permissions: {
           allow: [],
           ask: [],
-          deny: [
-            'command',
-            'read_file',
-            'write_file',
-            'read_url',
-            'execute_url',
-            'unsandboxed',
-            'mcp'
-          ].map((v) => v + '(*)')
+          deny: ['command', 'read_file', 'write_file', 'read_url', 'execute_url', 'mcp'].map(
+            (v) => v + '(*)'
+          )
         }
       }
       return {
@@ -176,6 +173,8 @@ function finalMessage(agent: string, r: ProcessResult) {
       row.type === 'result' &&
       row.subtype === 'success' &&
       row.is_error === false &&
+      !row.error &&
+      (row.stop_reason == null || ['end_turn', 'stop_sequence'].includes(String(row.stop_reason))) &&
       row.num_turns === 1 &&
       !list(row.permission_denials).length
     )
@@ -222,13 +221,20 @@ function finalMessage(agent: string, r: ProcessResult) {
         throw Error('UNCONFIRMED_ANSWER')
       if (
         results.length === 1 &&
+        events.at(-1)?.event === 'result' &&
         result.status === 'SUCCESS' &&
         (result.num_turns == null || result.num_turns === 1) &&
         !result.error &&
-        !events.some((x) =>
-          ['error', 'tool_call', 'tool_use', 'tool_result', 'permission_request'].includes(
-            String(x.event)
-          )
+        !events.some(
+          (x) =>
+            x.error ||
+            x.is_error === true ||
+            ['error', 'tool_call', 'tool_use', 'tool_result', 'permission_request'].includes(
+              String(x.event)
+            ) ||
+            list(object(x.message).content).some((v) =>
+              ['tool_use', 'tool_call', 'tool_result'].includes(String(object(v).type))
+            )
         )
       )
         return valid(result.response)
@@ -266,12 +272,17 @@ export async function askOrca(
     let pending: Promise<ProcessResult> | undefined
     await port.permit(async () => {
       ensureActive()
-      const login = await selectedLogin(s, route, await port.account())
+      const identity = await port.account().catch((e) => {
+        if (e instanceof Error && e.message === 'TIMEOUT') throw Error('PREFLIGHT_TIMEOUT')
+        throw e
+      })
+      const login = await selectedLogin(s, route, identity)
       ensureActive()
       await verifyLogin(route.agent, login, (args, input, env) =>
         run(port.file, args, cwd, 10500, input, signal, env)
       ).catch((e) => {
         if (e instanceof Error && e.message === 'TIMEOUT') throw Error('ACCOUNT_UNAVAILABLE')
+        if (e instanceof Error && e.message === 'START_FAILED') throw Error('NO_RUNTIME')
         throw e
       })
       ensureActive()
@@ -284,16 +295,20 @@ export async function askOrca(
         responseLimit(route, prompt),
         request.input,
         signal,
-        login.env
+        login.env,
+        responseWatch(route.agent, port.progress)
       )
       port.sent?.()
+      port.progress?.('waiting')
     })
     if (!pending) throw Error('ACCOUNT_UNAVAILABLE')
     const result = await pending
     const usage = providerUsage(route.agent, result)
     if (usage) port.usage?.(usage)
     ensureActive()
-    return plannerAnswer(route.agent, result)
+    const answer = plannerAnswer(route.agent, result)
+    port.progress?.('validating')
+    return answer
   } finally {
     await rm(cwd, { recursive: true, force: true, maxRetries: 2 }).catch(() => {})
   }

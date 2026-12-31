@@ -1,4 +1,4 @@
-# Governor 5.0.0 for Orca
+# Governor 5.1.0 for Orca
 
 [한국어 안내](README.ko.md) · [Plugin page](https://orca.dev/plugins/probakcha/orca-governor) · [Releases](https://github.com/probakcha/orca-governor/releases)
 
@@ -19,10 +19,10 @@ orca plugin update probakcha.governor
 For a new GitHub installation, review the access notice and run the approval command Orca prints only if you agree.
 
 ```sh
-orca plugin install probakcha/orca-governor@v5.0.0
+orca plugin install probakcha/orca-governor@v5.1.0
 ```
 
-Version 5.0 uses the same Orca permissions as 4.0, including `history:read` for session totals. Reading local session files requires a separate opt-in for each workspace. Review the access shown by Orca when upgrading. Open with `orca plugin open probakcha.governor`. The update preserves workspace preferences, history, account groups and statistics. Regenerate an old preview for current project and account information. There is no automatic replay on upgrade. Governor supports local folders and Git worktrees. SSH, WSL and paired servers are excluded.
+Version 5.1 uses the same Orca permissions as 5.0, including `history:read` for session totals. Reading local session files requires a separate opt-in for each workspace. Review the access shown by Orca when upgrading. Open with `orca plugin open probakcha.governor`. The update preserves workspace preferences, history, account groups and statistics. Regenerate an old preview for current project and account information. There is no automatic replay on upgrade. Governor supports local folders and Git worktrees. SSH, WSL and paired servers are excluded.
 
 ## From goal to result
 
@@ -31,6 +31,10 @@ Version 5.0 uses the same Orca permissions as 4.0, including `history:read` for 
 - **Enhance** expands a request with acceptance criteria. **Undo** restores the original. Import UTF-8 Markdown or plain text up to 6,000 characters with the paperclip.
 - **Ask** answers questions about the project without starting implementation. It also works with a selected account group.
 - Ctrl or ⌘ with Enter submits the current mode. Switch between English and Korean at the top of the panel.
+
+## Keep token usage in view
+
+In **Settings**, **Tokens ↑** is visible before you enable an option. File excerpts can increase input tokens. Ultra can add work by delegating and Persistent can keep working longer. **Retry ↑** means a failed local check can lead to another AI attempt. Quota filters and agent selection do not carry a token warning.
 
 ## Choose Ultra and Persistent separately
 
@@ -50,7 +54,7 @@ Governor uses the live Orca catalog and requires a supporting Codex model and kn
 ## How requests and verification shape the plan
 
 - For “Fix the typo, do not deploy”, routing considers the typo while execution keeps the complete request. Governor checks drafts for common conflicts with export scope, formats, numbers, protected files and dependency restrictions. A clear conflict discards the generated draft, shows a local replacement and holds Auto for review. These English and Korean checks are heuristic. Use **Plan** to review important requirements.
-- **Settings → Share excerpts for Enhance and planning** starts off. Enabling it lets Enhance, Plan and the planning stage of Auto send excerpts from project guides, related implementations, tests and changed files to the planner. The limits are 2 files and 2,500 characters for brief requests, 4 and 6,000 for typical work, or 7 and 12,000 for complex work. Expand **Planner** for file names and line ranges. Changes to the excerpts invalidate reuse.
+- **Settings → Include excerpts in Enhance and planning** starts off. Enabling it lets Enhance, Plan and the planning stage of Auto send excerpts from project guides, related implementations, tests and changed files to the planner. The limits are 2 files and 2,500 characters for brief requests, 4 and 6,000 for typical work, or 7 and 12,000 for complex work. Expand **Planner** for file names and line ranges. Changes to the excerpts invalidate reuse.
 - **Plan adjustments** explains what to check next. A file already changed in an earlier step prompts verification before additional edits. A failed local check can trigger one targeted repair using the same criteria. Adjustments stay within the authorized steps and launch budget. Uncertain outcomes and repeated failures stop further attempts.
 
 ## Planning with Orca accounts
@@ -62,10 +66,14 @@ Governor uses the live Orca catalog and requires a supporting Codex model and kn
 - Each provider starts with its active account. A group with automatic switching enabled can also authorize a Codex or Claude switch during planning. Antigravity uses its active account only.
 - **Settings → Models, limits & verification → Planner** can pin a provider while leaving model and effort automatic. Pinning an execution agent, model or effort does not pin the planner. **Local rules** skips AI planning.
 - Auto selection and project groups require known quota. A manually selected provider outside a group can use an active account with unknown quota when **Require known quota** is off.
-- The progress line shows the selected model and adds elapsed time after 20 seconds. The panel continues waiting on the same job without sending another model request. Expand **Planner** or the source details under an answer for the background status, masked account and routing reason. A successful plan can be reused for up to five minutes while the goal, project snapshot, policy and route match. Ask replies are never reused.
-- The model has up to two minutes for routine replies and four minutes for long inputs or high reasoning effort. Project analysis and account checks run separately. You can **Cancel** at any time.
+- The progress line shows the selected model, reasoning effort, elapsed time and current stage from account checks through answer validation. The panel continues waiting on the same job without sending another model request. Expand **Planner** or the source details under an answer for the background status, masked account and routing reason. A successful plan can be reused for up to five minutes while the goal, project snapshot, policy and route match. Ask replies are never reused.
+- In Quality, a routine read-only review targets `high` when supported. High-impact work, architecture, cross-module analysis and explicit requests for a deep review can use higher effort.
+- The initial wait is two minutes for routine replies and four for long inputs or high reasoning effort. Fresh answer content in the last 45 seconds can extend the same request by at most two minutes. The extension ends after 45 seconds without new text. Heartbeats do not extend it. Project analysis and account checks run separately. You can **Cancel** at any time.
+- If a provider prints a terminal result but stays open, Governor allows a short grace period and validates the full response. Partial replies, timeout markers, duplicate completions and tool operations do not qualify as answers.
 - If there is no eligible route or no complete reply, Ask shows **No final answer** and the reason. Open the details for prepared files and local status. Planning shows a local draft and holds automatic execution for review. No automatic resend occurs after a request has started.
-- Each workspace temporarily excludes a busy provider, unavailable login or repeatedly failing model. These health signals stay in memory. A known failure before sending can select one other permitted route. With excerpts, the provider must stay the same. A login switch, cancellation, ambiguous outcome or sent request ends any automatic fallback.
+- A known failure before sending can select one other permitted route. With excerpts, the provider must stay the same. A login switch, cancellation, ambiguous outcome or sent request ends automatic fallback.
+- The first timeout excludes that planner model in this workspace for two minutes. Repeats within ten minutes extend the exclusion to four and then six minutes. After that a fading penalty favors comparable alternatives until the next success or one hour after the timeout. Restarts recover the time remaining from the existing local ledger.
+- If Ask cannot confirm a reply and another eligible model is available, **Retry with this model** shows the proposed provider, model and effort. The first call may already count. Clicking sends the same question and permitted excerpts once more. The offer expires after five minutes and respects provider pins, exclusions, groups and quota reserves. A change in the request, relevant evidence or settings prevents the retry. The retry uses an active login, skips any further AI check and appears under the original question in usage history.
 
 ## Ask about the code
 
@@ -178,7 +186,7 @@ The planner checks that the provider CLI login matches the account selected in O
 
 The planner runs in a temporary directory outside the workspace. It passes the goal, stack, file names, available checks and excerpts enabled for the current mode through standard input. It restricts tool use, checks for a completed response and cleans up the temporary directory. **Cancel** stops the background request. Work already processed may still count toward usage.
 
-**Code sharing in Ask is on by default.** Turn off **Settings → Include relevant code and documents in Ask** to omit file contents. The first Ask review can send up to seven files and 12,000 excerpt characters total, independently of the planning option. A code review naming one file has an 8,000-character excerpt budget. An eligible Quality check can send one additional prompt of up to 3,600 characters, including at most 1,150 new characters from the same files. These character limits do not measure billed tokens. In a Git repository it samples tracked files. Governor filters hidden paths, symbolic links, generated files, common credential files and lines resembling secrets. Filtering is imperfect. Disable both sharing options for repositories with sharing restrictions.
+**Code sharing in Ask is on by default.** Turn off **Settings → Include excerpts in Ask** to omit file contents. The first Ask review can send up to seven files and 12,000 excerpt characters total, independently of the planning option. A code review naming one file has an 8,000-character excerpt budget. An eligible Quality check can send one additional prompt of up to 3,600 characters, including at most 1,150 new characters from the same files. These character limits do not measure billed tokens. In a Git repository it samples tracked files. Governor filters hidden paths, symbolic links, generated files, common credential files and lines resembling secrets. Filtering is imperfect. Disable both sharing options for repositories with sharing restrictions.
 
 Governor keeps Ask replies and excerpts out of its saved plans and history. Provider and CLI retention policies and charges apply. **Implementation prompts remain in the Orca work chat and may be visible in local process arguments.** Keep secrets out of prompts.
 
