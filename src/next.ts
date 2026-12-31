@@ -1,7 +1,7 @@
 import { randomUUID } from 'node:crypto'
 import { checkNames, object, say, str } from './types.ts'
 import type { FollowUp, Lang, Lead, Preview, Run, Book, Mode } from './types.ts'
-import { complexity, kindFor, risky } from './router.ts'
+import { boundedChange, complexity, kindFor, risky } from './router.ts'
 import { isReview } from './intent.ts'
 import { lineDigest } from './review.ts'
 import type { Review } from './review.ts'
@@ -146,20 +146,33 @@ export class NextSteps {
     if (this.receipts.size > 16) this.receipts.delete(this.receipts.keys().next().value!)
     return { token, ...suggestion, leads: publicLeads(suggestion.leads) }
   }
-  select(owner: Owner, b: Book, input: unknown, mode: Mode): Transition {
-    const req = object(input),
-      r = this.receipts.get(str(req.token, 64))
-    const ids = req.selected
+  // Restoring a panel may only re-enable an existing choice. Never mint or
+  // extend a receipt, accept citations from the panel, or start work here.
+  private current(owner: Owner, b: Book, token: unknown) {
+    const r = this.receipts.get(str(token, 64))
     if (
       !r ||
-      !['auto', 'plan'].includes(mode) ||
       r.key !== owner.key ||
       r.panel !== owner.panel ||
       r.branch !== owner.branch ||
       r.until <= Date.now() ||
       r.run !== (b.run?.id || '') ||
       b.run?.recovery ||
-      b.run?.phase === 'unknown' ||
+      b.run?.phase === 'unknown'
+    )
+      return
+    return r
+  }
+  canContinue(owner: Owner, b: Book, token: unknown) {
+    return !!this.current(owner, b, token)
+  }
+  select(owner: Owner, b: Book, input: unknown, mode: Mode): Transition {
+    const req = object(input),
+      r = this.current(owner, b, req.token)
+    const ids = req.selected
+    if (
+      !r ||
+      !['auto', 'plan'].includes(mode) ||
       !Array.isArray(ids) ||
       ids.length > r.leads.length ||
       (!ids.length && r.leads.length) ||
@@ -181,6 +194,9 @@ export class NextSteps {
       from: 'ask',
       readOnly,
       leads,
+      ...(!readOnly && !leads.length && instruction === r.instruction && boundedChange(r.goal)
+        ? { bounded: true as const }
+        : {}),
       ...(r.edit ? { localOrigin: true as const } : {})
     }
     const unchanged = instruction === r.instruction && readyForDirect(r.cautious, leads)

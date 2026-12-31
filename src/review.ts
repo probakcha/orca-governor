@@ -7,6 +7,7 @@ import {
   checkCancelled,
   governorQuestion,
   governorVersion,
+  isTest,
   manifest,
   projectFile,
   terms
@@ -80,7 +81,6 @@ const sensitive =
 export const privateBlock =
   /-----BEGIN (?:[A-Z0-9 ]*PRIVATE KEY|OPENSSH|PGP|CERTIFICATE)|"type"\s*:\s*"service_account"/i
 const unsafeLine = /[\u0000-\u0008\u000b\u000c\u000e-\u001f\u007f\u202a-\u202e\u2066-\u2069]/u
-const testFile = /(?:^|\/)(?:tests?\/|[^/]*\.(?:test|spec)\.)/i
 const implementation =
   /(?:\b(?:function|class|def|func|fn|interface|throw|catch|return|if|await)\b|=>|\b(?:describe|test)\()/
 function relevant(goal: string, c: Context) {
@@ -273,7 +273,7 @@ export async function excerpts(
     if (words.some((w) => basename(path).toLowerCase().includes(w))) hit.relevance += 110
     if (self && /(?:worker|planning|engine|project|review|router|app|local)\.[jt]s$/.test(path))
       hit.relevance += 20
-    if (testFile.test(path) && !/테스트|test/i.test(goal)) hit.relevance -= 35
+    if (isTest(path) && !/테스트|test/i.test(goal)) hit.relevance -= 35
     if (goal.match(/[가-힣]/) && path.endsWith('README.ko.md')) hit.relevance += 15
     if (!/\.(?:md|css|html|json)$/i.test(path)) content.set(path, input)
     found.push(hit)
@@ -294,7 +294,7 @@ export async function excerpts(
     checkCancelled(signal)
     const focus = relatedSymbols(lead.snippet.text)
     for (const hit of found) {
-      if (primary.includes(hit) || testFile.test(hit.snippet.path)) continue
+      if (primary.includes(hit) || isTest(hit.snippet.path)) continue
       const code = content.get(hit.snippet.path)
       if (!code) continue
       const other = relatedSymbols(code)
@@ -319,7 +319,7 @@ export async function excerpts(
     }
   }
   if (planning) {
-    const test = found.find((f) => testFile.test(f.snippet.path))
+    const test = found.find((f) => isTest(f.snippet.path))
     const rule = found.find(
       (f) =>
         c.hints.includes(f.snippet.path) &&

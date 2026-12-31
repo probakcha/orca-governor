@@ -1,4 +1,4 @@
-// This view holds the last answer only while its panel and workspace stay open.
+// Suggestions and edits live only in this panel. The worker owns their validity.
 // Rendering, changing the selection and going back make no model requests.
 window.createGovernorNext = ({ t, esc, button, fold, msg }) => {
   function choice(step) {

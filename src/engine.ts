@@ -4,7 +4,7 @@ import { effectiveStrategy, active, object, list, str, say } from './types.ts'
 import type { Context, Preview, Book, Run, Phase, Evidence, Provider, Route, Source } from './types.ts'
 import { adjustPlan, changedRoute } from './adapt.ts'
 import { contradictions, forbidsDelegation, forbidsPersistent } from './intent.ts'
-import { parseResult, taskPrompt } from './planning.ts'
+import { expandedScope, parseResult, taskPrompt } from './planning.ts'
 import { routeFor, metricKey } from './router.ts'
 import { launchArgs, receipt, redact } from './local.ts'
 import { canRun, observe, rememberCost } from './allocation.ts'
@@ -423,6 +423,8 @@ function reroute(
   const route = routeFor({
     experience: port.experience,
     original: p.plan.goal,
+    follow: p.plan.followUp,
+    expanded: expandedScope(p.plan, step, p.context),
     goal: p.plan.goal + ' ' + step.title,
     kind: retry && !limited ? 'debug' : step.kind,
     affinity: !retry ? previous : undefined,

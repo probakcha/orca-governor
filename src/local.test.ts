@@ -3,8 +3,66 @@ import assert from 'node:assert/strict'
 import { mkdir, mkdtemp, writeFile, rm } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
-import { binary, contextFor, runFile, verify } from './local.ts'
-import type { Source } from './types.ts'
+import { binary, catalogFailure, contextFor, localSource, launchArgs, runFile, verify } from './local.ts'
+import { isTest, rankedFiles } from './project.ts'
+import type { Source, Route } from './types.ts'
+
+test('use the host workspace selector exactly once for discovery and launch', async () => {
+  const path = await mkdtemp(join(tmpdir(), 'governor-selector-'))
+  try {
+    for (const [id, expected] of [
+      [
+        'identity:wt2:local:22ad6512-26dc-4944-b868-146533c5062e',
+        'identity:wt2:local:22ad6512-26dc-4944-b868-146533c5062e'
+      ],
+      ['folder:work', 'folder:work'],
+      ['repo::C:/Orca/Work tree', 'id:repo::C:/Orca/Work tree'],
+      ['id:legacy', 'id:legacy']
+    ]) {
+      const s = await localSource({ id, path, hostId: 'local' })
+      assert.equal(s.id, id)
+      assert.equal(s.selector, expected)
+      const args = launchArgs(s, { agent: 'codex', model: 'mini', effort: 'low' } as Route)
+      assert.equal(args[args.indexOf('--worktree') + 1], expected)
+    }
+    await assert.rejects(
+      localSource({ id: 'identity:wt2:other:test', path, hostId: 'other' }),
+      /NOT_LOCAL/
+    )
+    assert.throws(() => catalogFailure(Error('selector_not_found')), /WORKSPACE_ADDRESS/)
+    assert.equal(catalogFailure(Error('TIMEOUT')), null)
+  } finally {
+    await rm(path, { recursive: true, force: true })
+  }
+})
+
+test('nested test directories are ranked and paired consistently with evidence selection', () => {
+  const source = 'src/catalog/labels.js',
+    nested = 'src/tests/labels.js'
+  for (const name of [
+    nested,
+    'src/test/labels.js',
+    'src/__tests__/labels.js',
+    'tests/labels.js',
+    'packages/X/Tests/view.ts',
+    'src/a.spec.ts',
+    'src/labels.test.js'
+  ])
+    assert.equal(isTest(name), true)
+  for (const name of [source, 'src/contest/form.ts', 'src/testsHelper.ts', 'testimony/model.ts'])
+    assert.equal(isTest(name), false)
+  for (const review of [true, false]) {
+    assert.equal(
+      rankedFiles([nested, 'tests/labels.js'], '파일 확인', false, review)[0],
+      'tests/labels.js'
+    )
+    assert.equal(rankedFiles([nested, source], '표시 문구 관련 파일', false, review)[0], source)
+    assert.equal(rankedFiles([nested, source], nested, false, review)[0], nested)
+  }
+  const files = [source, ...Array.from({ length: 20 }, (_, i) => 'src/lib/other' + i + '.ts'), nested]
+  assert.ok(rankedFiles(files, 'catalog').indexOf(nested) > 12)
+  assert.equal(rankedFiles(files, 'catalog', false, true)[12], nested)
+})
 
 test('a disposable project discovers checks, tests real pass/fail and excludes credential files', async () => {
   const dir = await mkdtemp(join(tmpdir(), 'governor-check-'))

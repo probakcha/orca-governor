@@ -37,12 +37,13 @@ import type { Plan, Preview, Route } from './types.ts'
 import { areaKey, executionActivity, topicFor, who } from './activity.ts'
 import type { Activity } from './activity.ts'
 import { period, reportData, reportPrompt, since } from './insights.ts'
-import { workspaceView } from './meter.ts'
+import { missingSessions, workspaceView } from './meter.ts'
 import { NextSteps, remainingChecks, repairTransition, hasReadOnlyScope } from './next.ts'
 import type { Transition } from './next.ts'
 import { Records } from './records.ts'
 import { Journal } from './journal.ts'
 import { detailKey, readSessionDetails } from './session-files.ts'
+import type { SessionDetails } from './session-files.ts'
 
 const fingerprint = (s: Source) =>
   createHash('sha256')
@@ -71,6 +72,7 @@ const claims = new Map<
   { project: string; files: string[]; agent: string; member?: string; cost: number }
 >()
 const editing = new Set<string>()
+const scans = new Map<string, AbortController>()
 const projectOf = (s: Source) => s.project || fingerprint(s)
 let timer: ReturnType<typeof setTimeout> | undefined
 let alive = false
@@ -98,10 +100,23 @@ export default function activate(orca: OrcaWorkerApi) {
   }
   // Perform history lookups outside the checkpoint lock. If another job starts
   // before the host replies, defer the merge until the next explicit refresh.
-  const measureSession = async (s: Source) => {
+  const measureSession = async (s: Source, signal?: AbortSignal) => {
+    const key = fingerprint(s)
     const raw = await sessionList(s)
-    if (locked.has(fingerprint(s))) return
-    await guard(s, () => journal.reconcile(fingerprint(s), s.id, raw))
+    if (locked.has(key)) return
+    // Post-run collection reads host counters only. Provider files require a
+    // visible Insights request and the existing per-workspace opt-in.
+    let local: SessionDetails | undefined
+    if (signal && !signal.aborted && (await consentFor(key))) {
+      const scoped = missingSessions(raw, s.id, (await journal.read(key)).rows)
+      if (scoped.sessions.length) local = await scan(s, signal, scoped)
+    }
+    if (locked.has(key) || signal?.aborted) return
+    await guard(s, async () => {
+      await focused(key)
+      if (signal?.aborted || (local && !(await consentFor(key)))) return
+      return journal.reconcile(key, s.id, raw, local)
+    })
   }
   const steps = new NextSteps()
   const present = (b: Book) => {
@@ -421,6 +436,17 @@ export default function activate(orca: OrcaWorkerApi) {
         data.fast === true ? cache.get(key)?.data || [] : await getProviders(s, data.refresh === true)
     }
   })
+  on('canContinue', async (x, _signal, panel) => {
+    const key = str(x.workspace)
+    if (!key) throw Error('FOCUS_CHANGED')
+    const s = await focused(key)
+    const b = await load(s, true)
+    return (
+      !b.damage &&
+      (!b.run || !active(b.run.phase)) &&
+      steps.canContinue({ key, panel, branch: s.branch }, b, x.token)
+    )
+  })
   on('workspaceActivity', async (x) => {
     const key = str(x.workspace)
     if (!key) throw Error('FOCUS_CHANGED')
@@ -446,8 +472,27 @@ export default function activate(orca: OrcaWorkerApi) {
       return true
     })
   })
-  const scans = new Map<string, AbortController>()
   const consentFor = async (key: string) => (await orca.storage.get(detailKey(key))) === true
+  async function scan(s: Source, signal: AbortSignal, raw: unknown, start = 0) {
+    const key = fingerprint(s)
+    scans.get(key)?.abort()
+    const ctrl = new AbortController()
+    scans.set(key, ctrl)
+    const abort = () => ctrl.abort()
+    signal.addEventListener('abort', abort, { once: true })
+    try {
+      if (signal.aborted) throw Error('ABORTED')
+      await focused(key)
+      if (ctrl.signal.aborted || !(await consentFor(key))) throw Error('ABORTED')
+      const details = await readSessionDetails(raw, s.id, s.path, ctrl.signal, undefined, start)
+      if (ctrl.signal.aborted || !(await consentFor(key))) throw Error('ABORTED')
+      await focused(key)
+      return details
+    } finally {
+      signal.removeEventListener('abort', abort)
+      if (scans.get(key) === ctrl) scans.delete(key)
+    }
+  }
   on('sessionDetails', async (x) => {
     if (!str(x.workspace)) throw Error('FOCUS_CHANGED')
     const s = await focused(str(x.workspace)),
@@ -481,25 +526,7 @@ export default function activate(orca: OrcaWorkerApi) {
       }
       const book = await journal.read(key)
       await focused(key)
-      let details
-      if (await consentFor(key)) {
-        scans.get(key)?.abort()
-        const ctrl = new AbortController()
-        scans.set(key, ctrl)
-        const abort = () => ctrl.abort()
-        signal.addEventListener('abort', abort, { once: true })
-        try {
-          if (signal.aborted) throw Error('ABORTED')
-          await focused(key)
-          if (ctrl.signal.aborted || !(await consentFor(key))) throw Error('ABORTED')
-          details = await readSessionDetails(raw, s.id, s.path, ctrl.signal, undefined, start)
-          if (ctrl.signal.aborted || !(await consentFor(key))) throw Error('ABORTED')
-          await focused(key)
-        } finally {
-          signal.removeEventListener('abort', abort)
-          if (scans.get(key) === ctrl) scans.delete(key)
-        }
-      }
+      const details = (await consentFor(key)) ? await scan(s, signal, raw, start) : undefined
       const view = workspaceView(raw, s.id, book.rows, start, Date.now(), details)
       const offset = Number.isSafeInteger(x.offset)
         ? Math.max(0, Math.min(Number(x.offset), view.sessions.length))
@@ -522,13 +549,19 @@ export default function activate(orca: OrcaWorkerApi) {
       )
     ) {
       try {
-        await measureSession(s)
+        await measureSession(s, x.scope === 'governor' ? signal : undefined)
       } catch {
         historyError = true
       }
     }
     await focused(key)
-    return { ...(await journal.view(key, x)), available, historyError, scope: 'governor' }
+    return {
+      ...(await journal.view(key, x)),
+      available,
+      historyError,
+      enabled: available && (await consentFor(key)),
+      scope: 'governor'
+    }
   })
   on('annotate', async (x) => {
     if (!str(x.workspace)) throw Error('FOCUS_CHANGED')
@@ -621,6 +654,7 @@ export default function activate(orca: OrcaWorkerApi) {
           direct: false,
           follow: {
             ...prev.plan.followUp,
+            bounded: updated === prev.plan.goal ? prev.plan.followUp.bounded : undefined,
             readOnly:
               prev.plan.followUp.readOnly || hasReadOnlyScope(updated.slice(prev.plan.goal.length))
           }
@@ -716,6 +750,7 @@ export default function activate(orca: OrcaWorkerApi) {
       const planningProviders = retry ? retryCatalog(eligible, retry.target) : eligible
       const planner = plannerRoute({
         health,
+        follow: transition?.follow,
         goal,
         mode,
         lang,
@@ -1203,6 +1238,7 @@ export default function activate(orca: OrcaWorkerApi) {
       const b = await load(s)
       if (b.run && active(b.run.phase)) throw new Error('ALREADY_ACTIVE')
       if (x.history === true) {
+        scans.get(fingerprint(s))?.abort()
         steps.clear(fingerprint(s))
         availability.delete(fingerprint(s))
         retries.clear(fingerprint(s))
@@ -1237,6 +1273,8 @@ export default function activate(orca: OrcaWorkerApi) {
 export function deactivate() {
   alive = false
   plannerJobs.close()
+  for (const scan of scans.values()) scan.abort()
+  scans.clear()
   if (timer) clearTimeout(timer)
   timer = undefined
   cancelled.clear()

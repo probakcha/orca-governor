@@ -38,6 +38,9 @@ const providers = providersFrom(
   { rateLimits: { codex: { session: { usedPercent: 22 } } } }
 )
 const source = { id: 'abc', label: 'Sandbox', branch: 'main', path: 'none' }
+const other = { ...source, id: 'other', label: 'Elsewhere' }
+let focus = source,
+  workspaceEvent
 const book = initialBook()
 const active = 'a'.repeat(24),
   second = 'b'.repeat(24)
@@ -100,8 +103,18 @@ const request = async (name, data, options) => {
   JSON.parse(JSON.stringify(data))
   outbound.push(name)
   switch (name) {
+    case 'canContinue':
+      if (last.holdContinuation) await last.holdContinuation
+      return {
+        ok: true,
+        data:
+          focus === source &&
+          data.workspace === focus.id &&
+          data.token === last.offer?.token &&
+          !last.expired
+      }
     case 'workspaceActivity':
-      assert.equal(data.workspace, 'abc')
+      assert.equal(data.workspace, focus.id)
       return { ok: true, data: { concurrent: context.concurrent } }
     case 'sessionDetails':
       assert.equal(data.workspace, 'abc')
@@ -168,7 +181,13 @@ const request = async (name, data, options) => {
     case 'overview':
       return {
         ok: true,
-        data: { book, workspace: source, context, providers, groups }
+        data: {
+          book: focus === source ? book : initialBook(),
+          workspace: { ...focus, contextId: 'identity:' + focus.id },
+          context,
+          providers,
+          groups
+        }
       }
     case 'setGroups': {
       const g = normalizeGroups(data.groups)
@@ -327,6 +346,7 @@ const mock = {
   },
   on: (name, callback) => {
     if (name === 'agent.status.changed') activity = callback
+    if (name === 'workspace.changed') workspaceEvent = callback
   },
   files: {
     saveAs: async (opts) => {
@@ -340,6 +360,12 @@ dom.window.orca = mock
 dom.window.eval(src)
 const $ = (s) => dom.window.document.querySelector(s)
 const wait = () => new Promise((r) => setTimeout(r, 8))
+const switchTo = async (target) => {
+  focus = target
+  workspaceEvent({ context: { workspaceId: 'identity:' + target.id } })
+  await wait()
+  assert.ok($('#error').hidden, $('#error').textContent)
+}
 const click = async (s) => {
   assert.ok($(s), s)
   $(s).click()
@@ -751,6 +777,34 @@ await click('[data-lead="0"]')
 type('#nextPrompt', '')
 assert.ok(choices.every((s) => $(s).disabled))
 type('#nextPrompt', 'Keep existing behavior')
+await switchTo(other)
+assert.equal($('#goal').value, '')
+assert.ok(!$('.next-step') && !$('#transient').textContent.includes('Keep existing behavior'))
+type('#goal', 'Unsent in another project')
+let finishRestore
+last.holdContinuation = new Promise((done) => {
+  finishRestore = done
+})
+await switchTo(source)
+assert.ok(!$('.next-step'))
+await switchTo(other)
+finishRestore()
+delete last.holdContinuation
+await wait()
+assert.equal($('#goal').value, 'Unsent in another project')
+assert.ok(!$('.next-step'))
+await switchTo(source)
+assert.equal($('#goal').value, 'Review the pagination helper')
+assert.ok($('.next-step details').open)
+assert.equal($('#nextPrompt').value, 'Keep existing behavior')
+assert.equal($('[data-lead="1"]').checked, false)
+assert.ok(!$('.next-step img'))
+assert.equal($(choices[1]).disabled, true)
+assert.equal(countRequests('start'), starts)
+assert.doesNotMatch(
+  JSON.stringify([...store]),
+  /Keep existing behavior|Unsent in another project|panel-test/
+)
 assert.ok($(choices[0]).classList.contains('primary'))
 assert.equal(countRequests('draft'), prior)
 await click(choices[0])
@@ -776,6 +830,12 @@ assert.match(last.report, /Selected scope/)
 assert.doesNotMatch(last.report, /Needs confirmation/)
 assert.ok(!$('#work img'))
 assert.ok($('#work [data-usage="' + traceId + '"]'))
+await switchTo(other)
+assert.equal($('#goal').value, 'Unsent in another project')
+assert.ok(!$('[data-action="back-answer"]'))
+await switchTo(source)
+assert.equal(countRequests('draft'), prior + 1)
+assert.equal(countRequests('start'), starts)
 await click('[data-action="back-answer"]')
 assert.equal($('#goal').value, 'Review the pagination helper')
 assert.equal($('#composer').hidden, false)
@@ -787,6 +847,7 @@ assert.equal(countRequests('draft'), prior + 1)
 await click('[data-action="execute"]')
 assert.equal(countRequests('draft'), prior + 1)
 assert.equal(countRequests('start'), starts + 1)
+assert.equal($('#goal').value, 'Review the pagination helper')
 last.offer = { ...suggestion, leads: suggestion.leads.slice(0, 1) }
 await click('[data-mode="ask"]')
 type('#goal', 'Fix just this typo')
@@ -813,7 +874,26 @@ await click('[data-mode="ask"]')
 await click('#submit')
 type('#goal', 'Different question')
 assert.equal($('.next-step'), null)
+await click('#submit')
+last.expired = true
+const afterAsk = countRequests('draft')
+await switchTo(other)
+await switchTo(source)
+assert.match($('#transient').textContent, /Previous answer/)
+assert.ok(!$('.next-step'))
+assert.equal(countRequests('draft'), afterAsk)
+assert.equal(countRequests('start'), starts + 3)
 delete last.offer
+type('#goal', 'Plain question')
+await click('#submit')
+await switchTo(other)
+await switchTo(source)
+assert.equal($('#goal').value, 'Plain question')
+assert.match($('#transient').textContent, /text <img/)
+assert.ok(!$('#transient img') && !$('.next-step'))
+assert.doesNotMatch($('#transient').textContent, /Previous answer/)
+assert.equal(countRequests('draft'), afterAsk + 1)
+assert.equal(countRequests('start'), starts + 3)
 const preview = await draft({
   goal: 'Use this',
   lang: 'en',
@@ -894,5 +974,5 @@ assert.ok(!$('#composer').hidden)
 assert.ok(!$('.damage'))
 dom.window.close()
 console.log(
-  'OK · Ask to Plan and Auto, scoped prompts, approval, back navigation, recovery, independent Ultra and Persistent controls, adjustment history, review scope, excerpts, project choice, privacy, XSS, planning, accounts, handoff, history, model insights, workspace scope, AI analysis and locales'
+  'OK · Ask to Plan and Auto, scoped prompts, approval, back navigation, workspace switching, stale replies, recovery, independent Ultra and Persistent controls, adjustment history, review scope, excerpts, project choice, privacy, XSS, planning, accounts, handoff, history, model insights, workspace scope, AI analysis and locales'
 )

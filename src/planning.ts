@@ -4,7 +4,15 @@ import type { Experience } from './insights.ts'
 import { dispatchTitle } from './meter.ts'
 import { publicLeads } from './next.ts'
 import { randomUUID } from 'node:crypto'
-import { compactQuestion, kindFor, risky, routeFor, plannerRoute } from './router.ts'
+import {
+  boundedChange,
+  namedSource,
+  compactQuestion,
+  kindFor,
+  risky,
+  routeFor,
+  plannerRoute
+} from './router.ts'
 import { object, lines, str, list, safeFile, say, checkNames, effectiveStrategy } from './types.ts'
 import type {
   Context,
@@ -366,8 +374,11 @@ export async function draft(i: BriefInput, signal?: AbortSignal, ask?: Advisor):
               '요청 조건과 충돌해 도우미 초안을 제외했습니다. ',
               'The draft conflicted with your request and was discarded. '
             ) + problems.join(' ')
-        } else {
-          const missing = preservedConditions(goal).filter((c) => !plan.brief.includes(c))
+        } else if (!i.follow) {
+          // A follow-up displays the full original request next to the plan.
+          // Never repeat fragments of its routing instructions in the brief.
+          const summary = [plan.brief, ...plan.acceptance]
+          const missing = preservedConditions(goal).filter((c) => !summary.some((s) => s.includes(c)))
           if (missing.length)
             plan.brief +=
               '\n' + say(l, '원래 요청의 조건', 'Original constraints') + '\n' + missing.join('\n')
@@ -499,6 +510,11 @@ function combine(a: Piece, b: Piece): Piece {
     files: lines([...a.files, ...b.files], 16, 140)
   }
 }
+export function expandedScope(plan: Plan, piece: Piece, c: Context) {
+  if (plan.pieces.length > 1 || piece.files.length > 1) return true
+  const target = namedSource(plan.goal)
+  return !!target && piece.files.some((f) => f !== target && !(c.root && f === c.root + '/' + target))
+}
 export function prepare(i: BriefInput, plan: Plan): Preview {
   const { context: c, lang: l, mode, source } = i
   const p = { ...i.policy, strategy: effectiveStrategy(i.policy) }
@@ -534,6 +550,15 @@ export function prepare(i: BriefInput, plan: Plan): Preview {
       )
   }
   if (plan.source !== 'local') blocks.push(...contradictions(plan.goal, plan, l))
+  const target = (i.follow ? i.follow.bounded : boundedChange(plan.goal)) && namedSource(plan.goal)
+  if (target && plan.source === 'local' && !plan.localCheck) {
+    const file = c.paths.find((f) => f === target || (c.root && f === c.root + '/' + target))
+    if (file && safeFile(file))
+      plan = {
+        ...plan,
+        pieces: plan.pieces.map((piece) => ({ ...piece, files: [file] }))
+      }
+  }
   if (c.root) {
     const prefix = c.root + '/'
     plan = {
@@ -551,6 +576,7 @@ export function prepare(i: BriefInput, plan: Plan): Preview {
     const a = routeFor({
       ...i,
       original: plan.goal,
+      expanded: expandedScope(plan, piece, c),
       goal: plan.goal + ' ' + piece.title,
       kind: piece.kind,
       risk: plan.risk
@@ -570,6 +596,7 @@ export function prepare(i: BriefInput, plan: Plan): Preview {
         route: routeFor({
           ...i,
           original: plan.goal,
+          expanded: true,
           goal: plan.goal + ' ' + joined.title,
           kind: joined.kind,
           risk: plan.risk

@@ -1,14 +1,16 @@
 import { knownEffort, list, object, safeId, safeModel, str } from './types.ts'
 import { localKey } from './session-files.ts'
-import type { SessionDetails } from './session-files.ts'
+import type { LocalDetail, SessionDetails } from './session-files.ts'
+import { validSessionId } from './session-metadata.ts'
 import type { ModelSlice } from './session-metadata.ts'
+import type { RecordValue } from './types.ts'
 import type { Activity } from './activity.ts'
 import type { ProcessResult } from './local.ts'
 
 // A cache read or a reasoning token can already be included in another field.
 // Keep provider counters separate from the one total used for comparisons.
 export type Usage = {
-  source: 'provider' | 'session'
+  source: 'provider' | 'session' | 'local'
   total?: number
   input?: number
   output?: number
@@ -107,6 +109,10 @@ export function providerUsage(agent: string, reply: ProcessResult): Usage | unde
 }
 
 export const dispatchTitle = (id: string) => 'Governor • ' + id
+function titleMatches(title: string, attempt: string) {
+  const tag = dispatchTitle(attempt)
+  return title === tag || (title.startsWith(tag) && /\s/.test(title.charAt(tag.length)))
+}
 
 // Only accept an unambiguous, local, workspace-scoped match for this attempt.
 // The Orca chat id and the provider session id are not interchangeable.
@@ -118,18 +124,12 @@ export function sessionUsage(
   start: number,
   end: number
 ): Usage | undefined {
-  if (!/^[0-9a-f]{8}-(?:[0-9a-f]{4}-){3}[0-9a-f]{12}$/i.test(attempt) || !workspace || end < start)
-    return
+  if (!validSessionId(attempt) || !workspace || end < start) return
   const rows = list(object(raw).sessions)
     .map(object)
     .filter((r) => {
       if (r.hostId !== 'local' || r.workspaceId !== workspace || r.agent !== agent) return false
-      const title = str(r.title)
-      return (
-        title === dispatchTitle(attempt) ||
-        (title.startsWith(dispatchTitle(attempt)) &&
-          /\s/.test(title.charAt(dispatchTitle(attempt).length)))
-      )
+      return titleMatches(str(r.title), attempt)
     })
   if (rows.length !== 1) return
   const row = rows[0],
@@ -145,6 +145,111 @@ export function sessionUsage(
   )
     return
   return { source: 'session', total }
+}
+
+const pending = (a: Activity) =>
+  a.stage === 'execute' && !a.usage?.total && a.outcome !== 'unconfirmed' && a.outcome !== 'cancelled'
+
+function withinAttempt(a: Activity, first: unknown, last: unknown) {
+  return (
+    typeof first === 'number' &&
+    Number.isSafeInteger(first) &&
+    first > 0 &&
+    typeof last === 'number' &&
+    Number.isSafeInteger(last) &&
+    first <= last &&
+    first >= a.at - 5000 &&
+    last <= a.at + a.ms + 5000
+  )
+}
+
+// Narrow the input *before* file discovery. Timestamps can rule a session
+// out, but can never prove that it belongs to a particular Governor run.
+export function missingSessions(raw: unknown, workspace: string, rows: Activity[]) {
+  const missing = rows.filter(
+    (a) =>
+      pending(a) && a.run && a.step && !sessionUsage(raw, workspace, a.agent, a.id, a.at, a.at + a.ms)
+  )
+  const sessions = list(object(raw).sessions)
+    .slice(0, 200)
+    .map(object)
+    .filter(
+      (r) =>
+        r.hostId === 'local' &&
+        r.workspaceId === workspace &&
+        validSessionId(str(r.sessionId)) &&
+        missing.some((a) => a.agent === r.agent && withinAttempt(a, r.createdAt, r.updatedAt))
+    )
+  return { sessions }
+}
+
+function proven(a: Activity, r: RecordValue, detail?: LocalDetail) {
+  const d = detail?.dispatch
+  if (
+    !d ||
+    detail.partial ||
+    !tokens(detail.tokens) ||
+    !detail.parts.length ||
+    a.stage !== 'execute' ||
+    a.agent !== r.agent ||
+    d.attempt !== a.id ||
+    d.run !== a.run ||
+    d.part !== a.step ||
+    !withinAttempt(a, d.first, d.last) ||
+    !withinAttempt(a, r.createdAt, r.updatedAt)
+  )
+    return false
+  if (d.status === 'done')
+    return ['verified', 'reported', 'check_failed', 'environment'].includes(a.outcome)
+  return d.status === a.outcome || (d.status === 'failed' && a.outcome === 'check_failed')
+}
+
+// A provider may finish before the host updates its running flag or title.
+// Never merge by session name, timestamp or a guessed chat id alone.
+export function localUsage(
+  raw: unknown,
+  workspace: string,
+  a: Activity,
+  local?: SessionDetails
+): Usage | undefined {
+  if (!local || local.limited || !workspace || !pending(a)) return
+  const sessions = list(object(raw).sessions)
+    .slice(0, 200)
+    .map(object)
+    .filter((r) => r.hostId === 'local' && r.workspaceId === workspace && r.agent === a.agent)
+  const matches = sessions.filter(
+    (r) =>
+      local.entries.get(localKey(a.agent, str(r.sessionId)))?.dispatch?.attempt === a.id ||
+      titleMatches(str(r.title), a.id)
+  )
+  if (matches.length !== 1) return
+  const row = matches[0],
+    id = str(row.sessionId)
+  if (
+    !validSessionId(id) ||
+    (str(row.title).startsWith('Governor • ') && !titleMatches(str(row.title), a.id))
+  )
+    return
+  const detail = local.entries.get(localKey(a.agent, id))
+  if (
+    !detail ||
+    !proven(a, row, detail) ||
+    !detail.tokens ||
+    (row.totalTokens != null && row.totalTokens !== 0 && row.totalTokens !== detail.tokens)
+  )
+    return
+  const part = detail.parts[0]
+  return {
+    source: 'local',
+    total: detail.tokens,
+    ...(detail.dispatch?.io || {}),
+    ...(detail.parts.length > 1
+      ? { mixed: true }
+      : {
+          ...(part.model ? { model: part.model } : {}),
+          ...(part.effort ? { effort: part.effort } : {})
+        })
+  }
 }
 
 // Orca's session history is a separate, read-only view. Deduplicate by host
@@ -221,8 +326,12 @@ export function workspaceView(
     const messages = tokens(r.messageCount)
     if (messages != null) current.messages = Math.max(current.messages || 0, messages)
     const marker = str(r.title).match(/^Governor • ([0-9a-f-]{36})(?:\s|$)/i)
-    if (marker) {
-      const k = localKey(agent, marker[1]),
+    const detail = local?.entries.get(key)
+    const attempt = detail?.dispatch?.attempt
+    const found = attempt ? attempts.get(localKey(agent, attempt)) : undefined
+    const label = marker?.[1] || (found && proven(found, r, detail) ? attempt : undefined)
+    if (label) {
+      const k = localKey(agent, label),
         job = attempts.get(k)
       const set = markers.get(k) || new Set<string>()
       set.add(key)

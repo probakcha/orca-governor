@@ -1,4 +1,5 @@
-import { numbered, visible, isTest } from './evidence.ts'
+import { numbered, visible } from './evidence.ts'
+import { isTest } from './project.ts'
 import type { Excerpt, ReviewEvidence } from './evidence.ts'
 import type { Point, LimitFact } from './syntax.ts'
 import { object, say, str, effectiveStrategy } from './types.ts'

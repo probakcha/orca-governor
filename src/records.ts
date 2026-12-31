@@ -49,6 +49,8 @@ function validFollowUp(value: unknown) {
   return (
     !!str(follow.flow) &&
     (follow.from === 'ask' || follow.from === 'repair') &&
+    (follow.bounded === undefined ||
+      (follow.bounded === true && follow.from === 'ask' && !follow.readOnly)) &&
     typeof follow.readOnly === 'boolean' &&
     Array.isArray(follow.leads) &&
     follow.leads.length <= 3 &&

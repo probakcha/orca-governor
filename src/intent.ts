@@ -74,7 +74,8 @@ const segments = (s: string) =>
   s.split(/[\n;。!?]|[.](?=\s|$)|[，,](?=\s)|(?<=말고|않고|없이)\s+(?=\S)/).filter(Boolean)
 export function preservedConditions(goal: string) {
   const clauses = goal
-    .split(/[\n;。!?]|[.](?=\s|$)|[，,](?=\s)/)
+    // Keep both sides of a condition, including comma-separated alternatives.
+    .split(/[\n;。!?]|[.](?=\s|$)/)
     .map((s) => s.trim())
     .filter((s) => !!s && s !== '원래 질문과 유지할 조건' && s !== 'Original question and constraints')
   return [

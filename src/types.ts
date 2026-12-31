@@ -135,6 +135,7 @@ export type FollowUp = {
   flow: string
   from: 'ask' | 'repair'
   localOrigin?: true
+  bounded?: true
   readOnly: boolean
   leads: Lead[]
 }

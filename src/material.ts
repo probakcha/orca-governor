@@ -3,6 +3,7 @@ import { excerpts } from './review.ts'
 import type { Review } from './review.ts'
 import type { Context, Material } from './types.ts'
 import { safeFile } from './types.ts'
+import { isTest } from './project.ts'
 import { complexity, kindFor, risky } from './router.ts'
 
 const budgets = { brief: [2, 2500], focused: [4, 6000], deep: [7, 12000] } as const
@@ -14,7 +15,7 @@ function depth(goal: string): Level {
 type File = Review['files'][number]
 const purpose = (c: Context, f: File): Material['sources'][number]['purpose'] => {
   if (c.hints.includes(f.path)) return 'rule'
-  if (/(?:^|\/)(?:tests?\/|[^/]*\.(?:test|spec)\.)/i.test(f.path)) return 'test'
+  if (isTest(f.path)) return 'test'
   return c.dirty.includes(f.path) ? 'change' : 'source'
 }
 function select(goal: string, c: Context, items: File[], level: Level) {

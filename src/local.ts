@@ -243,11 +243,21 @@ export async function accountCall(s: Source, args: string[]) {
   if (!reply.ok || !reply.result) throw Error('ACCOUNT_UNAVAILABLE')
   return reply.result
 }
+export function catalogFailure(reason: unknown): null {
+  if (
+    reason instanceof Error &&
+    /^(?:selector_not_found|selector_ambiguous|ambiguous_selector|invalid_selector|workspace_not_found|worktree_not_found)$/.test(
+      reason.message
+    )
+  )
+    throw Error('WORKSPACE_ADDRESS')
+  return null
+}
 export async function discover(s: Source) {
   const selector = ['--worktree', s.selector]
   const [installed, models, account] = await Promise.all([
-    cli(s.path, ['agent', 'installed', ...selector]).catch(() => null),
-    cli(s.path, ['agent', 'models', ...selector], 35000).catch(() => null),
+    cli(s.path, ['agent', 'installed', ...selector]).catch(catalogFailure),
+    cli(s.path, ['agent', 'models', ...selector], 35000).catch(catalogFailure),
     accountCall(s, ['list']).catch(() => null)
   ])
   return providersFrom(installed, models, account)
@@ -517,7 +527,9 @@ export async function localSource(w: RecordValue): Promise<Source> {
     label: str(w.name, 160) || basename(path),
     project: str(w.projectId) || null,
     branch: str(w.branch, 90),
-    selector: id.startsWith('folder:') ? id : 'id:' + id
+    // New hosts supply a complete CLI selector. Legacy Git rows are unqualified.
+    // Keep the original ID for host calls, workspace fingerprints and history.
+    selector: /^(?:folder|identity|id):/.test(id) ? id : 'id:' + id
   }
 }
 export function launchArgs(s: Source, r: Route, prompt?: string) {

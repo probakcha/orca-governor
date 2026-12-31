@@ -1,5 +1,5 @@
 import { basename } from 'node:path'
-import { checkCancelled } from './project.ts'
+import { checkCancelled, isTest } from './project.ts'
 import { localSyntax } from './syntax.ts'
 import type { Point, Link, LimitFact } from './syntax.ts'
 
@@ -13,7 +13,6 @@ export type ReviewEvidence = {
   links: Link[]
   targets: Target[]
 }
-export const isTest = (path: string) => /(?:^|\/)(?:tests?\/|[^/]*\.(?:test|spec)\.)/i.test(path)
 export const numbered = (f: Excerpt) =>
   f.text.split('\n').map((text, i) => ({ line: f.numbers?.[i] ?? f.start + i, text }))
 export function ranges(f: Excerpt) {

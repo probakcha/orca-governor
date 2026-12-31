@@ -408,18 +408,22 @@ export function terms(goal: string) {
     ])
   ].slice(0, 36)
 }
+// One definition for ranking, pairing tests, evidence selection and citation checks.
+export const isTest = (path: string) =>
+  /(?:^|\/)(?:(?:tests?|__tests__)\/|[^/]*\.(?:test|spec)\.)/i.test(path)
 export function rankedFiles(paths: string[], goal: string, self = false, review = false) {
   const words = terms(goal)
   const lower = goal.toLowerCase().replace(/\\/g, '/')
   const score = (p: string) => {
     const path = p.toLowerCase()
     const name = basename(path)
+    const testing = isTest(path)
     let n =
       Number(path.includes('/') && lower.includes(path)) * 1000 +
       Number(lower.includes(name)) * 160 +
-      Number(/^(src|app|lib|server|client|panel)\//.test(p)) * 5
+      Number(!testing && /^(src|app|lib|server|client|panel)\//.test(path)) * 5
     for (const word of words) if (path.includes(word)) n += name.includes(word) ? 20 : 9
-    if (/(\.test\.|\.spec\.|^tests?\/)/.test(path)) n -= 9
+    if (testing) n -= 9
     if (/^(?:src\/)?(index|main|app|server|worker)\.[a-z]+$/.test(path)) n += 5
     if (
       self &&
@@ -438,7 +442,6 @@ export function rankedFiles(paths: string[], goal: string, self = false, review 
   if (!review) return ranked
   // Let matching tests compete even when a large project has many more
   // high-ranking source files than the local read budget.
-  const isTest = (p: string) => /(?:^|\/)(?:tests?\/|[^/]*\.(?:test|spec)\.)/i.test(p)
   const stems = ranked
     .filter((p) => !isTest(p))
     .slice(0, 12)

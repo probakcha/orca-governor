@@ -467,6 +467,33 @@ window.createGovernorInsights = function ({ t, esc, request, errorText, analyze,
       if (u[key] != null) usage += line(name, num(u[key]))
     }
     if (u.usd) usage += line(t('공급자 추정 비용', 'Provider estimate'), usd(u.usd))
+    if (u.source === 'local') {
+      usage += hint(
+        t(
+          '로컬 기록의 실행 표식과 완료 보고가 일치합니다.',
+          'The launch marker and final receipt match in the local session.'
+        )
+      )
+      if (u.input != null && u.output != null)
+        usage += hint(
+          t(
+            '입력과 출력만 합산했습니다. 캐시 읽기는 별도이며 실제 과금량과 다를 수 있습니다.',
+            'Input plus output only. Cache reads are separate. Billed usage may differ.'
+          )
+        )
+    } else if (a.stage === 'execute' && !u.total && data.available && a.outcome !== 'unconfirmed') {
+      usage += hint(
+        data.enabled
+          ? t(
+              '이 실행에 해당하는 토큰을 확인하지 못했습니다. 합계에서 제외합니다.',
+              'No reliable count for this run. Excluded from totals.'
+            )
+          : t(
+              '작업 공간 전체에서 로컬 모델 정보를 켜면 누락된 사용량을 확인할 수 있습니다.',
+              'Turn on local model details under Workspace to check for missing usage.'
+            )
+      )
+    }
     if (u.mixed || (u.model && u.model !== a.model))
       usage += line(t('배정한 모델', 'Routed model'), a.model || a.agent)
     if (u.mixed)
@@ -510,7 +537,11 @@ window.createGovernorInsights = function ({ t, esc, request, errorText, analyze,
       esc(info.filter(Boolean).join(' · ')) +
       '</small>' +
       line(
-        u.source === 'session' ? t('세션 토큰', 'Session tokens') : t('토큰', 'Tokens'),
+        u.source === 'local'
+          ? t('로컬 실행 토큰', 'Local run tokens')
+          : u.source === 'session'
+            ? t('세션 토큰', 'Session tokens')
+            : t('토큰', 'Tokens'),
         u.total ? num(u.total) : t('미확인', 'Unknown')
       ) +
       (usage
@@ -693,8 +724,8 @@ window.createGovernorInsights = function ({ t, esc, request, errorText, analyze,
   const pair = (s) => [s.model || t('모델 미확인', 'Unknown model'), effortName(s.effort)].join(' · ')
   function fileConsent() {
     const helper = t(
-      '현재 작업 공간에 해당하는 Codex·Claude·Antigravity 세션 파일에서 모델, 추론 수준, 토큰을 확인합니다. 파일에는 대화 내용도 들어 있습니다. 본문은 저장하거나 전송하지 않습니다.',
-      'Reads model, effort and usage from local Codex, Claude and Antigravity files for this workspace. Files may contain messages. Their text is never saved or sent by Governor.'
+      '이 작업 공간의 Codex·Claude·Antigravity 파일에서 모델, 추론 수준, 토큰을 확인합니다. Governor 실행 표식과 완료 보고가 일치하면 누락된 사용량을 기록합니다. 대화 본문은 저장하거나 전송하지 않습니다.',
+      'Checks model, effort and tokens in local Codex, Claude and Antigravity sessions for this workspace. Matching launch and completion markers can fill gaps in Governor usage. Message text is never saved or sent.'
     )
     const action = data.enabled
       ? t('이 작업 공간에서 끄기', 'Turn off here')

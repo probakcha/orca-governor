@@ -151,6 +151,10 @@ function errorText(code) {
       'No matching record. Check the original conversation.'
     ],
     NO_WORKSPACE: ['프로젝트나 폴더를 먼저 열어주세요.', 'Open a project or folder in Orca first.'],
+    WORKSPACE_ADDRESS: [
+      'Orca가 작업 공간 주소를 찾지 못했습니다. 해당 작업 공간을 다시 열고 새로고침하세요.',
+      'Orca could not resolve this workspace. Reopen the workspace and refresh the panel.'
+    ],
     NOT_LOCAL: ['현재 버전은 로컬 프로젝트를 지원합니다.', 'This version supports local workspaces.'],
     NOT_PROJECT: ['프로젝트 전용 폴더를 선택하세요.', 'Select a project folder.'],
     FOCUS_CHANGED: [
@@ -214,16 +218,19 @@ function errorText(code) {
         ')'
 }
 function error(e) {
+  if (e?.message === 'STALE_REPLY') return
   const box = $('error')
   box.hidden = !e
   box.textContent = e ? errorText(e.name === 'AbortError' ? 'ABORTED' : e.code || e.message) : ''
 }
 async function request(name, data = {}, signal) {
+  const id = epoch
   const reply = await bridge.plugin.request(
     name,
     { workspace: snapshot?.workspace.id || '', ...data },
     { timeoutMs: 120000, ...(signal ? { signal } : {}) }
   )
+  if (id !== epoch) throw Error('STALE_REPLY')
   if (!reply?.ok) throw new Error(reply?.code || 'WORKER')
   return reply.data
 }
@@ -262,7 +269,7 @@ function updateControls() {
     document
       .querySelectorAll('[data-action="retry"],[data-action="clear"]')
       .forEach((a) => (a.disabled = true))
-  $('goal').readOnly = busy && !!controller
+  $('goal').readOnly = busy && (!ready || !!controller)
   $('attach').disabled = $('undo').disabled = busy || active()
   $('undo').hidden = !undo
   $('reload').disabled = busy || !!groupEdit
@@ -1171,6 +1178,83 @@ function drawRoute(r, background = false) {
 }
 const nextView = window.createGovernorNext({ t, esc, button, fold, msg })
 let answerStep = null
+let plainReply = null
+// In this panel only. Never write drafts, answer text or continuation
+// capabilities to disk, history, URL parameters or another workspace.
+const recent = new Map()
+const recentKey = (w) => JSON.stringify([w.id, w.branch || ''])
+function forgetDraft(key) {
+  clearTimeout(recent.get(key)?.timer)
+  recent.delete(key)
+}
+window.addEventListener('pagehide', () => {
+  for (const key of recent.keys()) forgetDraft(key)
+})
+function rememberDraft() {
+  if (!snapshot) return
+  const key = recentKey(snapshot.workspace)
+  // A second switch may arrive while the worker is validating this draft.
+  // The cached answer is still authoritative until restoration finishes.
+  if (!ready && recent.has(key)) return
+  forgetDraft(key)
+  if (book.damage || active() || !$('goal').value.trim()) return
+  if (recent.size >= 8) forgetDraft(recent.keys().next().value)
+  const ttl = 30 * 60000
+  recent.set(key, {
+    until: Date.now() + ttl,
+    timer: setTimeout(() => forgetDraft(key), ttl),
+    input: $('goal').value,
+    mode,
+    undo,
+    transient,
+    answerStep,
+    plainReply,
+    expanded: !!$('transient').querySelector('.next-step details')?.open,
+    run: book.run?.id,
+    preview: book.preview?.key
+  })
+}
+async function restoreDraft(id, s) {
+  const key = recentKey(s.workspace)
+  const draft = recent.get(key)
+  if (!draft) return
+  const step = draft.answerStep
+  let valid = false
+  if (
+    draft.until > Date.now() &&
+    step &&
+    !active() &&
+    !book.damage &&
+    draft.run === book.run?.id &&
+    draft.preview === book.preview?.key
+  ) {
+    valid = await request('canContinue', { token: step.next.token }).catch(() => false)
+  }
+  if (id !== epoch || snapshot !== s || recent.get(key) !== draft) return
+  forgetDraft(key)
+  if (
+    draft.until <= Date.now() ||
+    book.damage ||
+    active() ||
+    draft.run !== book.run?.id ||
+    draft.preview !== book.preview?.key
+  )
+    return
+  mode = draft.mode
+  $('goal').value = draft.input
+  undo = draft.undo
+  transient = draft.transient
+  if (step?.stage === 'preview') {
+    if (valid && step.previewKey === book.preview?.key) answerStep = step
+  } else if (step && valid && step.input === draft.input) {
+    showAnswer(step)
+    const scope = $('transient').querySelector('.next-step details')
+    if (scope) scope.open = draft.expanded
+  } else if (step || draft.plainReply) {
+    const saved = step || draft.plainReply
+    showPlainAnswer(saved.p, saved.trace, undefined, !!step || saved.expired)
+  }
+}
 const showingAnswer = () => answerStep?.stage === 'answer'
 const canGoBack = (p) =>
   !!answerStep && answerStep.stage === 'preview' && p.key === answerStep.previewKey
@@ -1363,10 +1447,19 @@ function renderPreview(p) {
       button('back-answer', t('← 답변으로', '← Back to answer'), 'bare') +
       '</div>'
     : ''
+  const original =
+    follow && p.plan.source !== 'local' && !p.plan.brief.includes(p.plan.goal)
+      ? '<p class="pre">' + esc(p.plan.goal) + '</p>'
+      : ''
   const scope =
     follow?.leads.length && !p.plan.localCheck
-      ? fold(t('선택한 작업', 'Selected scope') + ' · ' + follow.leads.length, items(selectedScope(p)))
-      : ''
+      ? fold(
+          t('선택한 작업', 'Selected scope') + ' · ' + follow.leads.length,
+          items(selectedScope(p)) + original
+        )
+      : original
+        ? fold(t('원래 요청과 조건', 'Original request and constraints'), original)
+        : ''
   return `<div class="box">${back}<div class="line wrap spread"><h2>${q ? t('결정이 필요해요', 'One decision') : t('실행 계획', 'Execution plan')}</h2>${tag(p.plan.source === 'local' ? t('로컬 규칙', 'Local rules') : names[p.plan.source] || p.plan.source)}</div>
  ${p.context.root ? '<p class="muted note">' + esc(t('대상 폴더 · ', 'Target folder · ') + p.context.root) + '</p>' : ''}
  ${plannerDetails(p)}${scope}
@@ -1456,7 +1549,7 @@ function renderRun(r) {
     )
     .join('')
   return `<div class="box"><div class="line spread"><span class="status">${t(...titles[r.phase])}</span><small>${r.launches} / ${p.policy.limit} ${t('회 실행', 'launches')}</small></div>
- <p>${esc((p.plan.followUp?.leads.map((l) => l.title).join(' · ') || p.plan.goal).slice(0, 250))}</p>
+ <p>${esc((p.plan.followUp?.leads.map((l) => l.title).join(' · ') || (p.plan.followUp && p.plan.source !== 'local' ? p.plan.brief : p.plan.goal)).slice(0, 250))}</p>
  <div class="runmeter">${meter((n / p.tasks.length) * 100)}</div>
  <h3>${r.index + 1} / ${p.tasks.length} · ${esc(p.tasks[r.index].title)}</h3>${drawRoute(r.route)}
  <p class="note">${esc(r.status)}</p>
@@ -1635,6 +1728,7 @@ function retryOption(offer, hasFiles) {
 }
 function showExtra(type, text, details = '', offer, hasFiles = false) {
   answerStep = null
+  plainReply = null
   dropRetry()
   if (offer) details = retryOption(offer, hasFiles) + details
   $('transient').hidden = !text && !details
@@ -1653,18 +1747,22 @@ function setBusy(text = '', cancel = false) {
 }
 async function handle(fn) {
   if (busy) return
+  const id = epoch
   error()
   try {
     await fn()
   } catch (e) {
+    if (id !== epoch) return
     if (e.message === 'BUSY') void updateActivity()
     error(e)
   } finally {
-    controller = null
-    setBusy()
+    if (id === epoch) {
+      controller = null
+      setBusy()
+    }
   }
 }
-async function refresh(fresh = false) {
+async function refresh(fresh = false, expected = '') {
   dropRetry()
   const id = ++epoch
   error()
@@ -1673,7 +1771,15 @@ async function refresh(fresh = false) {
   try {
     const s = await request('overview', { fast: true })
     if (id !== epoch) return
-    if (s.workspace.id !== snapshot?.workspace.id) {
+    if (expected && s.workspace.contextId && s.workspace.contextId !== expected)
+      throw Error('FOCUS_CHANGED')
+    const changed = !snapshot || recentKey(s.workspace) !== recentKey(snapshot.workspace)
+    if (changed) {
+      if (snapshot) {
+        rememberDraft()
+        snapshot = null
+        book = {}
+      }
       endGroups()
       $('goal').value = s.book.preview?.plan.goal || ''
       askDelete = false
@@ -1691,6 +1797,10 @@ async function refresh(fresh = false) {
     occupied = s.context.concurrent > 0
     snapshot = s
     book = s.book
+    if (changed) {
+      await restoreDraft(id, s)
+      if (id !== epoch) return
+    }
     renderBase()
     if (fresh) insights.invalidate()
     setBusy(t('모델 및 잔여량 확인 중', 'Checking models and quota'))
@@ -1731,6 +1841,7 @@ async function readBook() {
 }
 async function runPreview(p, reviewed) {
   if (occupied) return
+  const id = epoch
   if (
     reviewed &&
     (effectiveGoal() !== p.plan.goal ||
@@ -1741,16 +1852,25 @@ async function runPreview(p, reviewed) {
     return compose('plan')
   }
   setBusy(t('경로와 예비 사용량 재확인 중', 'Rechecking route and reserve'))
+  const origin = canGoBack(p) ? answerStep : null
   const before = snapshot.workspace.id
   const received = await request('start', {
     key: p.key,
     reviewed,
     ...(reviewed && p.plan.followUp?.readOnly ? { scopeApproved: true } : {})
   })
-  if (before !== snapshot?.workspace.id) return
+  if (id !== epoch || before !== snapshot?.workspace.id) return
   book = received
   answerStep = null
-  renderWork()
+  if (origin && !book.preview) {
+    // Keep the user's input ready for the next question. The execution
+    // checkpoint and exported report retain the complete approved scope.
+    $('goal').value = origin.input
+    undo = origin.undo
+    transient = origin.transient
+    mode = 'ask'
+    renderBase()
+  } else renderWork()
 }
 function effectiveGoal() {
   const text = $('goal').value.trim()
@@ -1836,7 +1956,7 @@ async function compose(type, retry, transition = {}) {
     true
   )
   const reply = await awaitDraft({ mode: type, goal, ...transition, ...(retry ? { retry } : {}) }, id)
-  if (!reply) return
+  if (!reply || id !== epoch) return
   insights.invalidate()
   const { preview: p, trace, providers, refreshUsage } = reply
   // A long answer may outlast another agent. Never re-enable a writer
@@ -1864,28 +1984,7 @@ async function compose(type, retry, transition = {}) {
       })
       return
     }
-    renderWork()
-    showExtra(
-      p.plan.note ? t('답변 미완료', 'No final answer') : t('답변', 'Answer'),
-      p.context.choices?.length
-        ? t('어느 프로젝트를 살펴볼까요?', 'Which project should I review?')
-        : p.plan.note || p.plan.answer,
-      (p.context.inventoryLimited
-        ? msg(t('일부 파일은 목록에 포함되지 않았습니다.', 'File discovery was incomplete.'))
-        : '') +
-        (trace?.origin === 'plugin' && (trace.stats?.grounded || trace.stats?.hypotheses)
-          ? msg(
-              t(
-                '설치본을 검토했습니다. 수정을 이어가려면 Governor 소스 폴더에서 질문하세요.',
-                'Reviewed the installed copy. Ask in the Governor source folder to continue with changes.'
-              )
-            )
-          : '') +
-        reviewDetails(p, trace) +
-        usageLink(p),
-      p.plan.note && !retry && reply.recovery,
-      !!trace?.files?.length
-    )
+    showPlainAnswer(p, trace, p.plan.note && !retry && reply.recovery)
     return
   }
   if (type === 'enhance') {
@@ -1914,6 +2013,39 @@ async function compose(type, retry, transition = {}) {
   } else renderWork()
   if (type === 'auto' && !p.blocks.length && !p.reviews.length && !p.plan.question)
     await runPreview(p, false)
+}
+function showPlainAnswer(p, trace, recovery, expired = false) {
+  renderWork()
+  showExtra(
+    p.plan.note ? t('답변 미완료', 'No final answer') : t('답변', 'Answer'),
+    p.context.choices?.length
+      ? t('어느 프로젝트를 살펴볼까요?', 'Which project should I review?')
+      : p.plan.note || p.plan.answer,
+    (expired
+      ? msg(
+          t(
+            '이전 답변입니다. 다음 작업을 시작하려면 다시 질문하세요.',
+            'Previous answer. Ask again to get fresh next steps.'
+          )
+        )
+      : '') +
+      (p.context.inventoryLimited
+        ? msg(t('일부 파일은 목록에 포함되지 않았습니다.', 'File discovery was incomplete.'))
+        : '') +
+      (trace?.origin === 'plugin' && (trace.stats?.grounded || trace.stats?.hypotheses)
+        ? msg(
+            t(
+              '설치본을 검토했습니다. 수정을 이어가려면 Governor 소스 폴더에서 질문하세요.',
+              'Reviewed the installed copy. Ask in the Governor source folder to continue with changes.'
+            )
+          )
+        : '') +
+      reviewDetails(p, trace) +
+      usageLink(p),
+    recovery,
+    !!trace?.files?.length
+  )
+  if (!p.plan.note && p.plan.answer && !p.context.choices?.length) plainReply = { p, trace, expired }
 }
 async function exportFile(r) {
   const p = r ? r.preview : book.preview
@@ -2060,9 +2192,13 @@ async function action(a) {
         return
       }
       await request('clear', { history: true })
+      for (const key of recent.keys()) {
+        if (JSON.parse(key)[0] === snapshot?.workspace.id) forgetDraft(key)
+      }
       insights.reset()
       askDelete = false
       undo = ''
+      transient = null
       $('goal').value = ''
       showExtra()
       await readBook()
@@ -2157,6 +2293,7 @@ document.addEventListener('click', (event) => {
   }
 })
 $('goal').addEventListener('input', () => {
+  plainReply = null
   if (showingAnswer()) dropNext()
   dropRetry()
   updateControls()
@@ -2191,10 +2328,13 @@ $('source').onchange = () =>
   handle(async () => {
     const f = $('source').files?.[0]
     if (!f) return
+    const id = epoch
     $('source').value = ''
     if (f.size > 24000 || !/\.(md|txt)$/i.test(f.name)) throw new Error('TOO_LARGE')
     const goal = [$('goal').value, (await f.text()).trim()].filter(Boolean).join('\n')
+    if (id !== epoch) return
     if (goal.length > 6000) throw new Error('TOO_LARGE')
+    plainReply = null
     if (showingAnswer()) dropNext()
     dropRetry()
     $('goal').value = goal
@@ -2261,9 +2401,13 @@ window.addEventListener('focus', () => {
 bridge.on('workspace.changed', (event) => {
   const key = event.context?.workspaceId || ''
   if (key !== workspaceEventId && workspaceEventId !== undefined) {
+    rememberDraft()
     controller?.abort()
+    controller = null
     ++epoch
     ++activitySerial
+    ++refreshSerial
+    clearTimeout(changedTimer)
     occupied = false
     snapshot = null
     book = {}
@@ -2273,9 +2417,10 @@ bridge.on('workspace.changed', (event) => {
     $('options').setAttribute('aria-expanded', 'false')
     $('goal').value = ''
     undo = ''
+    transient = null
     showExtra()
     renderBase()
-    void refresh()
+    void refresh(false, key)
   } else if (snapshot && key === workspaceEventId) void updateActivity()
   workspaceEventId = key
 })

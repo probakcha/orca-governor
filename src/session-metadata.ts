@@ -3,7 +3,17 @@ import { object, safeModel } from './types.ts'
 import type { RecordValue } from './types.ts'
 
 export type ModelSlice = { model: string; effort: string; tokens: number | null; segments: number }
+export type Dispatch = {
+  attempt: string
+  part: number
+  run: string
+  status: string
+  first: number
+  last: number
+  io?: { input: number; output: number; read?: number }
+}
 export type FileFacts = {
+  dispatch?: Dispatch
   first: number
   last: number
   parts: ModelSlice[]
@@ -35,7 +45,61 @@ const sameRoot = (root: string, cwd: unknown) => {
   return rel === '' || (!isAbsolute(rel) && rel !== '..' && !rel.startsWith('..' + sep))
 }
 type Meter = { model: string; effort: string; tokens?: number }
-type Quote = Meter & { buckets?: number[] }
+type Quote = Meter & { buckets?: number[]; io?: Dispatch['io'] }
+
+// A title may be rewritten by the provider. For a completed, single-turn
+// session require the launch header AND the final receipt in the right roles.
+// Tool output and quoted text aren't evidence. Never retain either message.
+class DispatchReader {
+  private attempt = ''
+  private part = 0
+  private invalid = false
+  result?: Pick<Dispatch, 'attempt' | 'part' | 'run' | 'status'>
+  reject() {
+    this.invalid = true
+    this.result = undefined
+  }
+  user(content: unknown) {
+    if (this.invalid) return
+    const header =
+      typeof content === 'string' &&
+      /^(?:<USER_REQUEST>\s*)?Governor • ([a-f0-9-]{36}) • part ([1-9]\d?)\/([1-9]\d?)\r?\n/.exec(
+        content.trimStart().slice(0, 160)
+      )
+    if (this.attempt || !header || !validSessionId(header[1]) || +header[2] > +header[3]) {
+      return this.reject()
+    }
+    this.attempt = header[1]
+    this.part = +header[2]
+  }
+  answer(value: unknown) {
+    this.result = undefined
+    if (!this.attempt || this.invalid) {
+      this.invalid = true
+      return
+    }
+    if (typeof value !== 'string') return
+    const end = value.trimEnd()
+    const line = end.slice(end.lastIndexOf('\n') + 1).trimStart()
+    const prefix = 'GOVERNOR_RESULT '
+    if (!line.startsWith(prefix) || line.length > 16384) return
+    try {
+      const v = object(JSON.parse(line.slice(prefix.length)))
+      if (
+        v.attempt === this.attempt &&
+        v.part === this.part &&
+        typeof v.run === 'string' &&
+        validSessionId(v.run) &&
+        typeof v.status === 'string' &&
+        ['done', 'blocked', 'failed', 'limited'].includes(v.status)
+      ) {
+        this.result = { attempt: this.attempt, part: this.part, run: v.run, status: v.status }
+      }
+    } catch {
+      // A malformed receipt leaves usage unassigned.
+    }
+  }
+}
 
 // Only scalar counters and route identifiers cross this boundary. Each instance
 // consumes one matching file. Never follow a referenced path in a transcript.
@@ -59,6 +123,7 @@ export class SessionReader {
   private index = 0
   private seenUsage = false
   private seenTotals = false
+  private dispatch = new DispatchReader()
   constructor(agent: string, id: string, workspace: string) {
     this.agent = agent
     this.id = id
@@ -86,8 +151,8 @@ export class SessionReader {
     }
     const at = dayTime(r.timestamp ?? r.created_at)
     if (at > 0) {
-      if (!this.first) this.first = at
-      this.last = at
+      this.first = Math.min(this.first || at, at)
+      this.last = Math.max(this.last, at)
     }
     if (this.agent === 'codex') this.codex(r)
     else if (this.agent === 'claude') this.claude(r)
@@ -102,6 +167,14 @@ export class SessionReader {
       return
     }
     if (!this.verified) return
+    // Codex also mirrors these turns in response_item. Count only explicit
+    // user_message/agent_message events, never instructions or tool results.
+    if (r.type === 'event_msg') {
+      if ((p.type === 'user_message' || p.type === 'agent_message') && !(dayTime(r.timestamp) > 0))
+        this.dispatch.reject()
+      if (p.type === 'user_message') this.dispatch.user(p.message)
+      if (p.type === 'agent_message') this.dispatch.answer(p.message)
+    }
     if (
       r.type === 'turn_context' ||
       r.type === 'thread_settings_applied' ||
@@ -191,10 +264,24 @@ export class SessionReader {
       return
     }
     if (r.sessionId === this.id && sameRoot(this.root, r.cwd)) this.verified = true
-    if (r.type !== 'assistant' || r.sessionId !== this.id) return
+    if (r.sessionId !== this.id) return
     const m = object(r.message)
+    if ((r.type === 'user' || r.type === 'assistant') && !(dayTime(r.timestamp) > 0))
+      this.dispatch.reject()
+    if (r.type === 'user') {
+      if (Array.isArray(m.content) && m.content.every((p) => object(p).type === 'tool_result')) return
+      this.dispatch.user(
+        Array.isArray(m.content) && m.content.length === 1 && object(m.content[0]).type === 'text'
+          ? object(m.content[0]).text
+          : m.content
+      )
+      return
+    }
+    if (r.type !== 'assistant') return
+    const last = Array.isArray(m.content) ? object(m.content.at(-1)) : undefined
+    this.dispatch.answer(last?.type === 'text' ? last.text : m.content)
     const model = modelOf(m.model)
-    if (!model || model === 'synthetic') return
+    if (!model || model === 'synthetic') return this.dispatch.reject()
     const effort = effortOf(r.effort ?? r.reasoningEffort ?? m.effort ?? object(m.output_config).effort)
     const u = object(m.usage)
     const buckets = [
@@ -234,9 +321,17 @@ export class SessionReader {
       return
     }
     // The parent brain directory has already been matched to the exact UUID.
+    if (r.type === 'USER_INPUT')
+      this.dispatch.user(
+        r.source === 'USER_EXPLICIT' && r.status === 'DONE' && dayTime(r.created_at) > 0
+          ? r.content
+          : undefined
+      )
     if (r.source !== 'MODEL' || r.type !== 'PLANNER_RESPONSE') return
+    if (r.status !== 'DONE' || !(dayTime(r.created_at) > 0)) this.dispatch.reject()
+    this.dispatch.answer(r.content)
     const name = modelOf(r.model)
-    if (!name) return
+    if (!name) return this.dispatch.reject()
     this.verified = true
     const level = name.match(
       /^((?:gemini|claude|gpt)-[a-z0-9._-]+?)[-:](minimal|low|medium|high|xhigh|max)$/i
@@ -255,9 +350,14 @@ export class SessionReader {
     }
     const previous = this.responses.get(key)
     if (previous && (previous.model !== model || previous.effort !== effort)) this.partial = true
+    const io =
+      r.total_tokens == null && input != null && output != null
+        ? { input, output, read: count(r.cache_read_tokens) }
+        : undefined
     this.responses.set(key, {
       model,
       effort,
+      io: (previous?.tokens || 0) > (tokens || 0) ? previous?.io : io,
       tokens: Math.max(tokens || 0, previous?.tokens || 0) || undefined
     })
   }
@@ -293,7 +393,28 @@ export class SessionReader {
     if (!grouped.size) return
     const parts = [...grouped.values()]
     if (this.partial) for (const part of parts) part.tokens = null
+    let dispatch: Dispatch | undefined
+    if (
+      this.dispatch.result &&
+      this.first &&
+      this.last &&
+      !this.partial &&
+      !this.initial &&
+      count(total)
+    ) {
+      dispatch = { ...this.dispatch.result, first: this.first, last: this.last }
+      if (this.agent === 'antigravity') {
+        const rows = [...this.responses.values()]
+        const sum = (k: 'input' | 'output' | 'read') =>
+          count(rows.reduce((n, v) => n + (v.io?.[k] ?? NaN), 0))
+        const input = sum('input'),
+          output = sum('output')
+        if (input !== undefined && output !== undefined && input + output === total)
+          dispatch.io = { input, output, read: sum('read') }
+      }
+    }
     return {
+      ...(dispatch ? { dispatch } : {}),
       parts,
       changes,
       lastRoute: previous,

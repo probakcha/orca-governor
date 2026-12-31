@@ -12,6 +12,7 @@ import type { Experience } from './insights.ts'
 import { object, list, str, safeId, safeModel, say } from './types.ts'
 import type {
   Kind,
+  FollowUp,
   Provider,
   Route,
   Model,
@@ -194,9 +195,50 @@ export function compactQuestion(goal: string) {
     )
   )
 }
+export function namedSource(work: string) {
+  const files = new Set(
+    work.match(/[\w@./-]+\.(?:[cm]?[jt]sx?|rs|go|py|md|vue|css|html|json|java|kt|swift|rb|cs|php)\b/gi)
+  )
+  return files.size === 1 ? [...files][0] : ''
+}
+// A short diagnosis alone is not simple. Require a file, an explicit
+// single-target restriction and a concrete, testable change. This affects
+// allocation only. Keep the original request, checks and launch gates intact.
+export function boundedChange(text: string) {
+  const work = requestedWork(text)
+  if (
+    work.length > 360 ||
+    risky(work) ||
+    isReview(work) ||
+    /동시|전체|모든|다중|여러|통합|리팩토|설계|구조|성능|근본|장시간|밤새|심층|정밀|철저|깊[이게]|병렬|최대\s*추론|끝날\s*때까지|완료할\s*때까지|최적화|의존성|취약점|\b(?:all files|multiple|across|parallel|architecture|performance|design|in[- ]depth|deep(?:ly)?|thorough(?:ly)?|exhaustive|concurren\w*|dependencies|refactor\w*|overnight|long[- ]running|work until|xhigh|ultra|persistent|optimization|root cause)\b/i.test(
+      work
+    )
+  )
+    return false
+  if (
+    !namedSource(work) ||
+    !/(?:[\w.)가-힣]|\x60)만\s*(?:수정|변경|고쳐|바꿔|건드|교체|편집)|(?:하나|한\s*곳)만|\b(?:only|just (?:the|this|one)|single (?:file|function))\b/i.test(
+      work
+    )
+  )
+    return false
+  if (/오타|맞춤법|(?:버튼|라벨)\s*문구|\b(?:typos?|spelling|button label)\b/i.test(work))
+    return !/오류|실패|성능|원인|\b(?:crash|error|fails?|diagnos\w*)\b/i.test(work)
+  return (
+    (work.match(/\d[\d,]*/g)?.length || 0) >= 2 &&
+    /이상|이하|>=|<=|\b(?:at least|at most|or (?:above|below|more|less|higher|greater)|and (?:above|below)|inclusive)\b/i.test(
+      work
+    ) &&
+    /미만|초과|그\s*외|아니면|그렇지|\b(?:otherwise|else|under|below|above|less than|more than)\b/i.test(
+      work
+    )
+  )
+}
 export type RouteInput = {
   goal: string
   original?: string
+  follow?: FollowUp
+  expanded?: boolean
   kind: Kind
   risk: boolean
   policy: Preferences
@@ -215,6 +257,13 @@ export function routeFor(x: RouteInput): Route | null {
   const { lang, kind } = x
   const p = { ...x.policy, strategy: effectiveStrategy(x.policy) }
   const choices: { score: number; route: Route }[] = []
+  const goal = x.original || x.goal
+  const bounded =
+    !x.retry &&
+    !x.risk &&
+    !x.expanded &&
+    !p.effort &&
+    (x.follow ? x.follow.bounded === true : boundedChange(goal))
   let raw = complexity(kind, x.goal, x.risk)
   // An ordinary read-only review benefits from a strong model at high effort.
   // Reserve the next tier for risky, multi-module or explicitly deep reviews.
@@ -235,6 +284,7 @@ export function routeFor(x: RouteInput): Route | null {
       raw = 3
     else if (x.planning === 'ask' && compactQuestion(x.goal)) raw = 1
   }
+  if (bounded && raw < 4 && !review) raw = 1
   const prev = tiers.indexOf(x.retry?.effort || '')
   const target = Math.min(
     ordinaryReview ? 3 : 4,
@@ -246,7 +296,6 @@ export function routeFor(x: RouteInput): Route | null {
   )
   // A generated step title can inform standard depth but cannot authorize
   // delegation or long-running work. Rely on the original request.
-  const goal = x.original || x.goal
   const advanced =
     x.planning || x.retry || p.effort
       ? ''
@@ -343,7 +392,8 @@ export function routeFor(x: RouteInput): Route | null {
       else if (effort) score += 6 - 2 * Math.abs(tiers.indexOf(effort) - target)
       if (target <= 1) score += light ? 16 : strong ? -8 : 2
       else if (target >= 3) score += strong ? 14 : light ? -13 : 4
-      else score += /sonnet|sol|carbon|codex/.test(n) ? 11 : light ? -2 : 1
+      else score += /sonnet|sol|carbon|codex/.test(n) ? 11 : light ? (bounded ? 10 : -2) : 1
+      if (bounded && target <= 2 && tiers.indexOf(effort) > 2) score -= 12
       if (kind === 'design' && /gemini|terra/.test(n)) score += 7
       if (kind === 'debug' && a.id === 'codex') score += 4
       if (x.planning && kind === 'docs' && a.id === 'claude') score += 4
@@ -365,15 +415,23 @@ export function routeFor(x: RouteInput): Route | null {
         ? say(lang, '검증 실패 후 재선택', 'Re-routed after a failed check')
         : x.risk
           ? say(lang, '영향이 큰 변경', 'High-impact change')
-          : p.strategy === 'quality'
-            ? say(lang, '품질 우선', 'Quality first')
-            : target < 2
-              ? say(lang, '작은 작업에 맞춘 가벼운 추론', 'Light reasoning for a small task')
-              : target >= 3
-                ? say(lang, '복잡한 변경과 진단', 'Complex change or diagnosis')
-                : x.planning
-                  ? say(lang, '요청 난이도와 사용량의 균형', 'Balanced depth and quota')
-                  : say(lang, '구현 범위와 사용량의 균형', 'Balanced implementation depth')
+          : bounded && target <= 2
+            ? p.strategy === 'quality'
+              ? say(
+                  lang,
+                  '품질 우선 · 한 파일의 명확한 변경',
+                  'Quality first · focused single-file change'
+                )
+              : say(lang, '한 파일의 명확한 변경', 'Focused single-file change')
+            : p.strategy === 'quality'
+              ? say(lang, '품질 우선', 'Quality first')
+              : target < 2
+                ? say(lang, '작은 작업에 맞춘 가벼운 추론', 'Light reasoning for a small task')
+                : target >= 3
+                  ? say(lang, '복잡한 변경과 진단', 'Complex change or diagnosis')
+                  : x.planning
+                    ? say(lang, '요청 난이도와 사용량의 균형', 'Balanced depth and quota')
+                    : say(lang, '구현 범위와 사용량의 균형', 'Balanced implementation depth')
       choices.push({
         score,
         route: {
@@ -467,7 +525,10 @@ export function planningPolicy(p: Preferences): Preferences {
   }
 }
 export function plannerRoute(
-  x: Pick<RouteInput, 'goal' | 'lang' | 'providers' | 'policy' | 'stats' | 'experience' | 'health'> & {
+  x: Pick<
+    RouteInput,
+    'goal' | 'lang' | 'providers' | 'policy' | 'stats' | 'experience' | 'health' | 'follow'
+  > & {
     mode: Mode
   }
 ): Route | null {

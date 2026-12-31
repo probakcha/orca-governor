@@ -2,7 +2,8 @@ import type { JsonValue, OrcaWorkerApi } from 'orca/worker'
 import { areaKey, compact, label, ledgerKey, putActivity, readLedger } from './activity.ts'
 import type { Availability } from './availability.ts'
 import type { Activity, Ledger } from './activity.ts'
-import { sessionUsage } from './meter.ts'
+import { localUsage, sessionUsage } from './meter.ts'
+import type { SessionDetails } from './session-files.ts'
 import { dashboard, experience, period } from './insights.ts'
 import type { RecordValue } from './types.ts'
 
@@ -73,12 +74,14 @@ export class Journal {
       this.warnings.add(key)
     }
   }
-  async reconcile(key: string, workspace: string, history: unknown) {
+  async reconcile(key: string, workspace: string, history: unknown, local?: SessionDetails) {
     const book = await this.read(key)
     let changed = false
     for (const row of book.rows) {
       if (row.stage !== 'execute' || row.usage?.total || row.outcome === 'unconfirmed') continue
-      const usage = sessionUsage(history, workspace, row.agent, row.id, row.at, row.at + row.ms)
+      const usage =
+        sessionUsage(history, workspace, row.agent, row.id, row.at, row.at + row.ms) ??
+        localUsage(history, workspace, row, local)
       if (!usage) continue
       row.usage = usage
       changed = true

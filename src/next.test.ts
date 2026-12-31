@@ -156,8 +156,11 @@ test('recommendations expose only scoped metadata, never the original answer, fi
 })
 test('only the originating panel, workspace, branch and a valid nonempty selection can continue', () => {
   const { steps, b, choice } = setup()
-  for (const change of [{ key: 'other' }, { panel: 'other' }, { branch: 'other' }])
+  assert.ok(steps.canContinue(owner, b, choice.token))
+  for (const change of [{ key: 'other' }, { panel: 'other' }, { branch: 'other' }]) {
+    assert.equal(steps.canContinue({ ...owner, ...change }, b, choice.token), false)
     assert.throws(() => steps.select({ ...owner, ...change }, b, choice, 'auto'), /STALE_NEXT/)
+  }
   for (const selected of [[], [2], [-1], [0, 0], ['0'], [0.5], null])
     assert.throws(() => steps.select(owner, b, { ...choice, selected }, 'plan'), /STALE_NEXT/)
   assert.throws(() => steps.select(owner, b, choice, 'ask'), /STALE_NEXT/)
@@ -170,6 +173,7 @@ test('only the originating panel, workspace, branch and a valid nonempty selecti
     /STALE_NEXT/
   )
   steps.clear(owner.key)
+  assert.equal(steps.canContinue(owner, b, choice.token), false)
   assert.throws(() => steps.select(owner, b, choice, 'auto'), /STALE_NEXT/)
 })
 test('no action for an incomplete reply, an informational answer, a disputed finding or packaged copy', () => {

@@ -6,8 +6,10 @@ import { tmpdir } from 'node:os'
 import { join, dirname } from 'node:path'
 import { SessionReader, validSessionId } from './session-metadata.ts'
 import { combineSegments, detailKey, localKey, readSessionDetails } from './session-files.ts'
-import { workspaceView, dispatchTitle } from './meter.ts'
+import { workspaceView, dispatchTitle, missingSessions, localUsage } from './meter.ts'
 import type { Activity } from './activity.ts'
+import { Journal } from './journal.ts'
+import type { OrcaWorkerApi } from 'orca/worker'
 import { object } from './types.ts'
 import * as worker from './worker.ts'
 
@@ -292,6 +294,199 @@ const save = async (file: string, rows: unknown[]) => {
   await mkdir(dirname(file), { recursive: true })
   await writeFile(file, rows.map((x) => JSON.stringify(x)).join('\n'))
 }
+const dispatch: Activity = {
+  id: randomUUID(),
+  run: randomUUID(),
+  goal: randomUUID(),
+  at: start,
+  ms: 7000,
+  step: 1,
+  stage: 'execute',
+  outcome: 'verified',
+  kind: 'test',
+  depth: 2,
+  area: 'test',
+  topic: 'shipping',
+  agent: 'antigravity',
+  model: 'planned',
+  effort: 'medium'
+}
+const header = dispatchTitle(dispatch.id) + ' • part 1/1\nprivate goals'
+const result =
+  'GOVERNOR_RESULT ' +
+  JSON.stringify({
+    attempt: dispatch.id,
+    run: dispatch.run,
+    part: 1,
+    status: 'done',
+    summary: 'private content'
+  })
+const question = {
+  type: 'USER_INPUT',
+  source: 'USER_EXPLICIT',
+  status: 'DONE',
+  created_at: stamp(0),
+  content: '<USER_REQUEST>\n' + header + '\n</USER_REQUEST>'
+}
+const finish = { ...agy('gemini-4-test-high', 2), status: 'DONE', content: 'private\n' + result }
+const rawSession = session('antigravity', { running: true })
+const history = { sessions: [rawSession] }
+test('A renamed, stale-running session can fill one finished dispatch once using both markers, without copying text', () =>
+  temporary(async (home, app) => {
+    await save(
+      join(
+        home,
+        '.gemini',
+        'antigravity-cli',
+        'brain',
+        id,
+        '.system_generated',
+        'logs',
+        'transcript_full.jsonl'
+      ),
+      [question, { ...agy('gemini-4-test-high', 1), status: 'DONE' }, finish, finish]
+    )
+    const candidates = missingSessions(
+      {
+        sessions: [
+          rawSession,
+          session('codex'),
+          session('antigravity', { hostId: 'remote' }),
+          session('antigravity', { workspaceId: 'neighbor' }),
+          session('antigravity', { updatedAt: start + 20000 }),
+          session('antigravity', { sessionId: 'invalid' })
+        ]
+      },
+      workspace,
+      [dispatch]
+    )
+    assert.deepEqual(candidates, history)
+    const details = await readSessionDetails(candidates, workspace, folder, undefined, { home, app })
+    const expected = {
+      source: 'local',
+      model: 'gemini-4-test',
+      effort: 'high',
+      input: 160,
+      output: 24,
+      read: 122,
+      total: 184
+    }
+    assert.deepEqual(localUsage(history, workspace, dispatch, details), expected)
+    const view = workspaceView(history, workspace, [dispatch], 0, Date.now(), details)
+    assert.equal(view.sessions[0].governor, true)
+    assert.equal(view.tokens, 184)
+    assert.ok(!JSON.stringify(view).includes(dispatch.id))
+    let writes = 0,
+      store: unknown = { rows: [dispatch] }
+    const journal = new Journal({
+      get: async () => structuredClone(store),
+      set: async (_key: string, value: unknown) => {
+        store = value
+        writes++
+      }
+    } as unknown as OrcaWorkerApi['storage'])
+    assert.equal(await journal.reconcile('fixture', workspace, history), false)
+    assert.equal(await journal.reconcile('fixture', workspace, history, details), true)
+    assert.equal(await journal.reconcile('fixture', workspace, history, details), false)
+    assert.equal(writes, 1)
+    const ledger = await journal.read('fixture')
+    assert.deepEqual(ledger.rows[0].usage, expected)
+    assert.doesNotMatch(
+      JSON.stringify(store),
+      /do not leak|private|USER_REQUEST|GOVERNOR_RESULT|sessionId/
+    )
+    assert.ok(!JSON.stringify(store).includes(id))
+    assert.equal(missingSessions(history, workspace, ledger.rows).sessions.length, 0)
+    for (const change of [
+      { step: 2 },
+      { run: randomUUID() },
+      { id: randomUUID() },
+      { agent: 'codex' },
+      { outcome: 'unconfirmed' as const },
+      { outcome: 'failed' as const },
+      { outcome: 'cancelled' as const },
+      { at: start - 30000 },
+      { usage: { source: 'provider' as const, total: 1 } }
+    ])
+      assert.equal(localUsage(history, workspace, { ...dispatch, ...change }, details), undefined)
+    for (const change of [
+      { hostId: 'remote' },
+      { workspaceId: 'neighbor' },
+      { agent: 'claude' },
+      { totalTokens: 100 },
+      { createdAt: start - 6000 },
+      { updatedAt: start + 13000 },
+      { title: dispatchTitle(randomUUID()) },
+      { title: dispatchTitle(dispatch.id) + 'X' }
+    ])
+      assert.equal(
+        localUsage({ sessions: [{ ...rawSession, ...change }] }, workspace, dispatch, details),
+        undefined
+      )
+    assert.equal(
+      localUsage({ sessions: [rawSession, rawSession] }, workspace, dispatch, details),
+      undefined
+    )
+    assert.equal(localUsage(history, workspace, dispatch, { ...details, limited: true }), undefined)
+    const native = {
+      sessions: [session('antigravity', { title: dispatchTitle(dispatch.id), totalTokens: 999 })]
+    }
+    assert.equal(missingSessions(native, workspace, [dispatch]).sessions.length, 0)
+  }))
+test('Only a single complete provider turn can prove local usage. Tool text, extra turns and broken logs do not', () => {
+  for (const values of [
+    [finish],
+    [question],
+    [question, { ...finish, status: 'RUNNING' }],
+    [question, { ...finish, created_at: null }],
+    [question, { ...finish, model: '' }],
+    [{ ...question, created_at: null }, finish],
+    [question, { ...finish, content: result.replace(dispatch.id, randomUUID()) }],
+    [question, { ...finish, content: result.replace('"part":1', '"part":2') }],
+    [question, { ...finish, type: 'GENERIC' }],
+    [question, { ...finish, content: 'Quoted ' + result }],
+    [{ ...question, content: 'Example\n' + header }, finish],
+    [question, finish, question],
+    [question, finish, agy('other', 3)],
+    [question, '{', finish],
+    [question, finish, '{'],
+    [question, { ...finish, content: 'GOVERNOR_RESULT {' }],
+    [{ ...question, source: 'TOOL' }, finish]
+  ])
+    assert.equal(read('antigravity', ...values)?.dispatch, undefined)
+  const detail = combineSegments({ ...ref, agent: 'antigravity' }, [
+    read('antigravity', question, { ...finish, created_at: stamp(30000) })!
+  ])!
+  assert.equal(
+    localUsage(history, workspace, dispatch, {
+      entries: new Map([[localKey('antigravity', id), detail]]),
+      limited: false
+    }),
+    undefined
+  )
+})
+test('Codex and Claude require their own typed user and final message events', () => {
+  const msg = (type: string, message: string) => ({
+    type: 'event_msg',
+    timestamp: stamp(100),
+    payload: { type, message }
+  })
+  const codex = [metadata(), settings('gpt-test'), msg('user_message', header), count(120, 120)]
+  assert.equal(read('codex', ...codex, msg('agent_message', result))?.dispatch?.attempt, dispatch.id)
+  assert.equal(read('codex', ...codex, msg('tool_output', result))?.dispatch, undefined)
+  const user = {
+    type: 'user',
+    sessionId: id,
+    cwd: folder,
+    timestamp: stamp(0),
+    message: { content: header }
+  }
+  const answer = claude('claude-test', 'high', 10)
+  answer.message.content = result
+  assert.equal(read('claude', user, answer)?.dispatch?.attempt, dispatch.id)
+  assert.equal(read('claude', user, { ...answer, isSidechain: true })?.dispatch, undefined)
+  assert.equal(read('claude', user, answer, user)?.dispatch, undefined)
+})
 test('Discovery reads only UUID files from local, in-scope sessions, deduplicates snapshots and supports cancellation', () =>
   temporary(async (home, app) => {
     const file = fileFor(home)
@@ -399,7 +594,7 @@ test('Read the matching Claude project and Antigravity slot, once per session, e
     )
     assert.equal(late.entries.size, 0)
   }))
-test('A workspace must explicitly opt in, can opt out, and no scope other than the workspace view reads local metadata', () =>
+test('Opt-in is workspace specific, revocable, and Governor skips session reads without a missing execution', () =>
   temporary(async (path, appPath) => {
     await mkdir(path, { recursive: true })
     await mkdir(appPath, { recursive: true })

@@ -1,4 +1,4 @@
-# Governor 6.1.0 for Orca
+# Governor 6.2.0 for Orca
 
 [한국어 안내](README.ko.md) · [Plugin page](https://orca.dev/plugins/probakcha/orca-governor) · [Releases](https://github.com/probakcha/orca-governor/releases)
 
@@ -19,10 +19,10 @@ orca plugin update probakcha.governor
 For a new GitHub installation, review the access notice and run the approval command Orca prints only if you agree.
 
 ```sh
-orca plugin install probakcha/orca-governor@v6.1.0
+orca plugin install probakcha/orca-governor@v6.2.0
 ```
 
-Version 6.1 uses the same Orca permissions as 6.0, including `history:read` for session totals. Reading local session files requires a separate opt-in for each workspace. Review the access shown by Orca when upgrading. Open with `orca plugin open probakcha.governor`. The update preserves workspace preferences, history, account groups and statistics. Regenerate an old preview for current project and account information. There is no automatic replay on upgrade. Governor supports local folders and Git worktrees. SSH, WSL and paired servers are excluded.
+Version 6.2 uses the same Orca permissions as 6.1, including `history:read` for session totals. Reading local session files requires a separate opt-in for each workspace. Review the access shown by Orca when upgrading. Open with `orca plugin open probakcha.governor`. The update preserves workspace preferences, history, account groups and statistics. Regenerate an old preview for current project and account information. There is no automatic replay on upgrade. Governor supports local folders and Git worktrees. SSH, WSL and paired servers are excluded.
 
 ## From goal to result
 
@@ -42,6 +42,7 @@ While another agent is working or waiting for input in the workspace, **Create p
 - **Auto run** can take a small, clear, low-risk change straight to a locally prepared step. More complex work can use the planner in the background. Open findings, product decisions, existing edits, sensitive changes or unknown quota can pause execution for review.
 - Expand **Scope and suggested prompt** to select up to three findings or edit the prompt. Governor carries your original constraints forward. It asks the agent to inspect the current code and callers, then fix only reproduced problems. A read-only request requires **Allow edits and run** before implementation. Other exclusions still apply.
 - **Back to answer** restores the previous selection and edits in the same panel. Displaying a suggestion, selecting items and going back use no model calls. Suggestions expire after 30 minutes and are bound to the original workspace and branch. A new question or worker restart can invalidate them. Ask again if cited lines or file access changed.
+- Returning to the same workspace and branch in an open panel restores your draft, answer, selected findings and edited prompt. The panel keeps up to eight such entries in memory for 30 minutes after leaving. Closing the panel drops them. A changed plan or run blocks restoration. An expired suggestion cannot start work. Expand the scope or original request in a follow-up plan to see the complete constraints.
 - **Usage by stage** groups the question, planning and implementation under one goal. Only actual requests count. Missing token measurements stay unknown.
 
 Informational answers, failed requests and reviews with no usable findings do not offer execution. If the review used the installed Governor package, open its source checkout to continue with changes.
@@ -84,6 +85,8 @@ Governor uses the live Orca catalog and requires a supporting Codex model and kn
 **Ask, Enhance, Plan and the planning stage of Auto run in the background.** Results appear in the Governor panel without opening a new chat or terminal. Only implementation opens an Orca work chat. Existing chats stay intact.
 
 **Orca Auto** is the default. Ask, Enhance, Plan and the planning stage of Auto compare the Codex, Claude and Antigravity accounts and models available in Orca. Small copy edits favor light models. Complex diagnostics and high-impact changes favor deeper reasoning. The choice accounts for supported effort levels, estimated usage, reserves, excluded agents and the selected project group.
+
+For a single named file with a clear restriction and explicit boundary behavior, Quality targets `medium` from Ask through a single implementation step. Balanced and Economy target `low`. Governor selects among supported levels. Deep reviews, high-impact work, wider changes and retries after failed checks are assessed separately. Explicit implementation model and effort settings still apply.
 
 - Each provider starts with its active account. A group with automatic switching enabled can also authorize a Codex or Claude switch during planning. Antigravity uses its active account only.
 - **Settings → Models, limits & verification → Planner** can pin a provider while leaving model and effort automatic. Pinning an execution agent, model or effort does not pin the planner. **Local rules** skips AI planning.
@@ -138,7 +141,7 @@ Expand **Model performance**. It opens on **Governor only** for the past 30 days
 
 Expand **Requests** to see retry tokens, time and known estimates within the totals. Each call's **Measurement details** shows how the model and effort were identified and why a route changed. Assigned-only models receive less weight in routing. Mismatched model or effort reports stay out of automatic learning.
 
-**Measurement.** A provider-reported model takes precedence over the requested model. The original route stays visible. Multi-model totals are shown separately and excluded from model recommendations and AI analysis. A route mismatch stays out of automatic learning. Background calls use counters reported by the provider tool. Implementation totals require one local session with a matching workspace, provider, unique dispatch marker and time window. A renamed session, missing history or ambiguous match can leave usage unknown. Cache and reasoning counts can overlap with input or output. Governor avoids adding them twice. Provider-supplied USD estimates are separate from bills and subscription quota changes.
+**Measurement.** A provider-reported model takes precedence over the requested model. The original route stays visible. Multi-model totals are shown separately and excluded from model recommendations and AI analysis. A route mismatch stays out of automatic learning. Background calls use counters reported by the provider tool. Implementation totals require one local session with a matching workspace, provider, unique dispatch marker and time window. If the title changed or totals are missing, optional local model details can help. Ambiguous matches stay unknown. Cache and reasoning counts can overlap with input or output. Governor avoids adding them twice. Provider-supplied USD estimates are separate from bills and subscription quota changes.
 
 A verified step needs both completion evidence and passing local checks. A self-report or `git diff --check` alone stays separate. Tokens per pass divide implementation tokens in the selection, including failed attempts and retries, by passed steps. Missing usage or incomplete checks leave that metric blank. Unit cost estimates require price coverage for every relevant call. Answer delivery alone never counts as accuracy.
 
@@ -147,6 +150,8 @@ A verified step needs both completion evidence and passing local checks. A self-
 Open **Model performance → Workspace** and expand a session under **Recent activity**. Orca's `history:read` permission supplies up to 200 recent sessions in the current local workspace. A title may contain part of the first message. Governor uses titles only to match its own launches. Repeated session IDs for the same provider count once. Dates filter by last activity and totals cover each session's lifetime. Closing the section restores **Governor only**.
 
 Choose **Show local model details → Allow in this workspace** to read model identifiers, reasoning levels and usage from matching local Codex, Claude Code and Antigravity session files. This is off by default. Files can contain messages. Governor processes the selected workspace's records locally and never saves or sends the message text from these files. To revoke access, choose **Local model details on → Turn off here**.
+
+After opting in, open or refresh **Governor only** to check completed implementation calls with missing usage. Governor selects candidates by workspace, provider and time. It requires one complete session with a matching launch marker and final receipt for the same run, step and attempt. Additional user turns or incomplete records prevent recovery. **Local run tokens** and reported model details are recorded once for that call. Turning access off stops future lookups. Previously recorded counts remain until the history is cleared.
 
 - **Recorded** shows settings found in the provider's log. If settings changed, the row shows the latest recorded setting and the change count. Expand it to compare per-setting token totals and the initial assignment when available.
 - **Assigned by Governor** shows what Governor requested at launch when provider records are unavailable. Missing information stays **Unknown**.

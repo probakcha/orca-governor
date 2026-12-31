@@ -2,10 +2,11 @@ import { lstat, open, readdir, realpath } from 'node:fs/promises'
 import { join, basename, dirname, resolve, relative, sep, isAbsolute } from 'node:path'
 import { homedir } from 'node:os'
 import { SessionReader, validSessionId } from './session-metadata.ts'
-import type { FileFacts, ModelSlice } from './session-metadata.ts'
+import type { Dispatch, FileFacts, ModelSlice } from './session-metadata.ts'
 import { list, object, str } from './types.ts'
 
 export type LocalDetail = {
+  dispatch?: Dispatch
   parts: ModelSlice[]
   changes: number
   source: 'provider'
@@ -195,6 +196,8 @@ async function parseFile(
       }
     }
     if (!skipping && pending.length) reader.accept(pending.toString('utf8'))
+    const final = await f.stat()
+    if (final.size !== before.size || final.mtimeMs !== before.mtimeMs) reader.incomplete()
     const facts = reader.finish()
     // Antigravity lacks cwd in planner events. Require both the scoped UUID
     // in the provider-owned brain directory and matching activity time.
@@ -334,6 +337,7 @@ export function combineSegments(ref: SessionRef, files: FileFacts[]): LocalDetai
   if (partial) for (const p of parts.values()) p.tokens = null
   return {
     source: 'provider',
+    ...(!partial && files.length === 1 && previous.dispatch ? { dispatch: previous.dispatch } : {}),
     parts: [...parts.values()],
     changes,
     lastRoute: previous.lastRoute,
