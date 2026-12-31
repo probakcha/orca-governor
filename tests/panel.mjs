@@ -50,6 +50,7 @@ providers[0].accounts = [active, second].map((key, i) => ({
   windows: [{ name: 'session', left: i ? 92 : 78, reset: Date.now() + 100000 }]
 }))
 let groups = normalizeGroups(null),
+  activity = () => {},
   listener = () => {},
   planning = () => {},
   last = {}
@@ -99,6 +100,9 @@ const request = async (name, data, options) => {
   JSON.parse(JSON.stringify(data))
   outbound.push(name)
   switch (name) {
+    case 'workspaceActivity':
+      assert.equal(data.workspace, 'abc')
+      return { ok: true, data: { concurrent: context.concurrent } }
     case 'sessionDetails':
       assert.equal(data.workspace, 'abc')
       assert.equal(data.enabled, data.consent)
@@ -321,7 +325,9 @@ const mock = {
       else listener = cb
     }
   },
-  on: () => {},
+  on: (name, callback) => {
+    if (name === 'agent.status.changed') activity = callback
+  },
   files: {
     saveAs: async (opts) => {
       assert.ok(opts.data.includes('Governor'))
@@ -717,6 +723,11 @@ assert.equal($('.next-step details').open, false)
 assert.ok(!$('.next-step img'))
 assert.match($('.next-step').textContent, /A scope <img/)
 const choices = ['[data-action="next-plan"]', '[data-action="next-auto"]']
+const agentEvent = async (n) => {
+  context.concurrent = n
+  activity({ workspaceId: null, state: n ? 'working' : 'done' })
+  await wait()
+}
 assert.ok($(choices[0]).classList.contains('primary'))
 assert.ok(!$(choices[1]).classList.contains('primary'))
 const prior = countRequests('draft')
@@ -725,6 +736,15 @@ await click('.next-step summary')
 await click('[data-lead="1"]')
 assert.equal($('#nextCount').textContent, '1 selected')
 assert.ok($(choices[1]).classList.contains('primary'))
+await agentEvent(2)
+assert.match($('#nextNote').textContent, /still create a plan/)
+assert.ok(!$(choices[0]).disabled && $(choices[1]).disabled)
+assert.ok($(choices[0]).classList.contains('primary'))
+await click(choices[1])
+assert.equal(countRequests('draft'), prior)
+assert.equal(countRequests('start'), starts)
+await agentEvent(1)
+assert.ok($(choices[1]).disabled)
 await click('[data-lead="0"]')
 assert.ok(choices.every((s) => $(s).disabled))
 await click('[data-lead="0"]')
@@ -740,6 +760,16 @@ assert.equal(JSON.stringify(last.draft.next.selected), '[0]')
 assert.equal(last.draft.mode, 'plan')
 assert.equal(countRequests('start'), starts)
 assert.match($('#work').textContent, /Run this plan/)
+assert.equal($('[data-action="execute"]').disabled, true)
+assert.equal($('[data-activity-note]').hidden, false)
+assert.match($('[data-activity-note]').textContent, /Another agent/)
+await click('[data-action="execute"]')
+assert.equal(countRequests('start'), starts)
+await agentEvent(0)
+assert.equal($('[data-action="execute"]').disabled, false)
+assert.equal($('[data-activity-note]').hidden, true)
+assert.equal(countRequests('start'), starts)
+assert.equal(countRequests('draft'), prior + 1)
 assert.equal($('#composer').hidden, true)
 await click('[data-action="export"]')
 assert.match(last.report, /Selected scope/)
@@ -829,6 +859,15 @@ assert.equal(last.recover.run, 'run-123')
 await click('[data-action="report"]')
 assert.match(last.report, /abc123/)
 assert.match(last.report, /Local check failed/)
+// A free local plan must not mask a real implementation call.
+preview.plan.localCheck = true
+preview.plan.followUp = { flow: traceId, from: 'ask', localOrigin: true, readOnly: false, leads: [] }
+await click('#reload')
+assert.equal(dom.window.document.querySelectorAll('#work [data-usage="' + traceId + '"]').length, 1)
+assert.match($('#work').textContent, /Usage by stage/)
+assert.doesNotMatch($('#work').textContent, /0 model calls/)
+delete preview.plan.localCheck
+delete preview.plan.followUp
 book.run.phase = 'failed'
 delete book.run.recovery
 book.remainingChecks = ['node --test']

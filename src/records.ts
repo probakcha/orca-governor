@@ -66,6 +66,7 @@ function validFollowUp(value: unknown) {
             !!str(ref.path) &&
             Number.isSafeInteger(ref.line) &&
             Number(ref.line) > 0 &&
+            (ref.fileDigest === undefined || /^[a-f0-9]{64}$/.test(str(ref.fileDigest))) &&
             /^[a-f0-9]{64}$/.test(str(ref.digest))
           )
         })

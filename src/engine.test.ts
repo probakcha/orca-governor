@@ -172,6 +172,26 @@ test('a changed or ambiguous target never launches or verifies against a differe
   assert.equal(x.run().phase, 'review')
   assert.equal(x.launches.length, 1)
 })
+test('a busy plan can only be launched explicitly once idle and still matching', async () => {
+  const w = setup()
+  w.p.mode = 'plan'
+  w.p.context.concurrent = w.c.concurrent = 1
+  await assert.rejects(w.start(), /BUSY/)
+  assert.equal(w.launches.length, 0)
+  assert.equal(w.b.preview?.key, w.p.key)
+  w.c.concurrent = 0
+  await assert.rejects(w.start(false), /REVIEW_REQUIRED/)
+  assert.equal(w.launches.length, 0)
+  await w.start()
+  assert.equal(w.launches.length, 1)
+
+  const changed = setup()
+  changed.p.mode = 'plan'
+  changed.p.context.concurrent = 1
+  changed.c.revision = 'other-agent-commit'
+  await assert.rejects(changed.start(), /CHANGED/)
+  assert.equal(changed.launches.length, 0)
+})
 test('one-time launch, polling, verification, and local history', async () => {
   const w = setup()
   await w.start()

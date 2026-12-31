@@ -104,8 +104,8 @@ const simpleMethods = new Set([
   'has',
   'get'
 ])
-function index(path: string, text: string) {
-  const tree = node(
+function program(path: string, text: string) {
+  return node(
     parse(text, {
       sourceType: 'unambiguous',
       attachComment: false,
@@ -115,6 +115,37 @@ function index(path: string, text: string) {
       ]
     }).program
   )!
+}
+
+// Resolve only a unique, single-line UI constant. Comments, computed values,
+// nested declarations and duplicated labels cannot establish this fact.
+export function labelLine(path: string, text: string, value: string): number | undefined {
+  if (!/\.[cm]?[jt]sx?$/i.test(path) || !text || text.indexOf(value) !== text.lastIndexOf(value)) return
+  try {
+    for (const statement of children(program(path, text), 'body')) {
+      const decl = statement.type === 'ExportNamedDeclaration' ? node(statement.declaration) : statement
+      if (decl?.type !== 'VariableDeclaration' || decl.kind !== 'const') continue
+      const vars = children(decl, 'declarations')
+      if (
+        vars.length !== 1 ||
+        !/(?:label|caption|title|message|text|placeholder|copy|button)$/i.test(name(node(vars[0].id)))
+      )
+        continue
+      const literal = node(vars[0].init)
+      if (
+        literal?.type === 'StringLiteral' &&
+        literal.value === value &&
+        literal.loc.start.line === literal.loc.end.line &&
+        text.slice(literal.start + 1, literal.end - 1) === value
+      )
+        return lineOf(literal)
+    }
+  } catch {
+    // Let the normal question path handle unsupported syntax.
+  }
+}
+function index(path: string, text: string) {
+  const tree = program(path, text)
   const root = scope(path, tree),
     scopes = [root]
   let count = 0

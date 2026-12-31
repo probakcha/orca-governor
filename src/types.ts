@@ -117,18 +117,24 @@ export type Context = {
 export type Piece = { title: string; kind: Kind; work: string; tests: string[]; files: string[] }
 export type Material = {
   level: 'metadata' | 'brief' | 'focused' | 'deep'
-  sources: { path: string; start: number; end: number; purpose: 'rule' | 'source' | 'test' | 'change' }[]
+  sources: {
+    path: string
+    start: number
+    end: number
+    purpose: 'rule' | 'source' | 'test' | 'change'
+  }[]
   digest: string
 }
 export type Lead = {
   title: string
   grounded: boolean
   highRisk: boolean
-  refs: { path: string; line: number; digest: string }[]
+  refs: { path: string; line: number; digest: string; fileDigest?: string }[]
 }
 export type FollowUp = {
   flow: string
   from: 'ask' | 'repair'
+  localOrigin?: true
   readOnly: boolean
   leads: Lead[]
 }
@@ -147,6 +153,7 @@ export type Plan = {
   background?: boolean
   traceId?: string
   measuredTokens?: number
+  localCheck?: boolean
   reused?: boolean
   note: string
   answer: string

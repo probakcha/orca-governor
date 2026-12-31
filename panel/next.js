@@ -84,7 +84,7 @@ window.createGovernorNext = ({ t, esc, button, fold, msg }) => {
       '</div>'
     )
   }
-  function sync(step, locked) {
+  function sync(step, locked, occupied = false) {
     const box = document.querySelector('.next-step')
     if (!box || !step) return
     const { simple, disabled, note } = choice(step)
@@ -93,13 +93,21 @@ window.createGovernorNext = ({ t, esc, button, fold, msg }) => {
       ? t(step.selected.length + '개 선택', step.selected.length + ' selected')
       : ''
     const message = box.querySelector('#nextNote')
-    if (message.textContent !== note) message.textContent = note
+    const current =
+      occupied && !disabled
+        ? t(
+            '다른 에이전트가 작업 중입니다. 계획은 지금 세울 수 있습니다.',
+            'Another agent is working here. You can still create a plan.'
+          )
+        : note
+    if (message.textContent !== current) message.textContent = current
     for (const mode of ['plan', 'auto']) {
       const el = box.querySelector('[data-action="next-' + mode + '"]')
-      const suggested = !disabled && simple === (mode === 'auto')
+      const suggested = !disabled && (simple && !occupied) === (mode === 'auto')
       el.classList.toggle('primary', suggested)
       el.setAttribute('aria-label', el.textContent + (suggested ? t(' · 추천', ' · Suggested') : ''))
-      el.disabled = locked || disabled
+      el.disabled = locked || disabled || (occupied && mode === 'auto')
+      el.setAttribute('aria-describedby', 'nextNote')
     }
     box
       .querySelectorAll('input,textarea,[data-action="next-reset"]')

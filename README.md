@@ -1,4 +1,4 @@
-# Governor 6.0.0 for Orca
+# Governor 6.1.0 for Orca
 
 [한국어 안내](README.ko.md) · [Plugin page](https://orca.dev/plugins/probakcha/orca-governor) · [Releases](https://github.com/probakcha/orca-governor/releases)
 
@@ -19,10 +19,10 @@ orca plugin update probakcha.governor
 For a new GitHub installation, review the access notice and run the approval command Orca prints only if you agree.
 
 ```sh
-orca plugin install probakcha/orca-governor@v6.0.0
+orca plugin install probakcha/orca-governor@v6.1.0
 ```
 
-Version 6.0 uses the same Orca permissions as 5.1, including `history:read` for session totals. Reading local session files requires a separate opt-in for each workspace. Review the access shown by Orca when upgrading. Open with `orca plugin open probakcha.governor`. The update preserves workspace preferences, history, account groups and statistics. Regenerate an old preview for current project and account information. There is no automatic replay on upgrade. Governor supports local folders and Git worktrees. SSH, WSL and paired servers are excluded.
+Version 6.1 uses the same Orca permissions as 6.0, including `history:read` for session totals. Reading local session files requires a separate opt-in for each workspace. Review the access shown by Orca when upgrading. Open with `orca plugin open probakcha.governor`. The update preserves workspace preferences, history, account groups and statistics. Regenerate an old preview for current project and account information. There is no automatic replay on upgrade. Governor supports local folders and Git worktrees. SSH, WSL and paired servers are excluded.
 
 ## From goal to result
 
@@ -36,6 +36,8 @@ Version 6.0 uses the same Orca permissions as 5.1, including `history:read` for 
 
 When a project question leads to an actionable change, the answer offers **Create plan** and **Auto run**. Both stay in the same position. Governor highlights one suggestion and waits for your choice.
 
+While another agent is working or waiting for input in the workspace, **Create plan** remains available and **Auto run** is disabled. Finishing that work never starts a queued run. Press the run button on your existing plan when ready. Governor checks the revision, changes and selected evidence again before sending work. Use the panel refresh button if the status is stale.
+
 - **Create plan** is recommended for several findings or open questions. Choose **Run this plan** to recheck the execution conditions and use the existing plan. An unchanged plan needs no new planner call.
 - **Auto run** can take a small, clear, low-risk change straight to a locally prepared step. More complex work can use the planner in the background. Open findings, product decisions, existing edits, sensitive changes or unknown quota can pause execution for review.
 - Expand **Scope and suggested prompt** to select up to three findings or edit the prompt. Governor carries your original constraints forward. It asks the agent to inspect the current code and callers, then fix only reproduced problems. A read-only request requires **Allow edits and run** before implementation. Other exclusions still apply.
@@ -45,6 +47,14 @@ When a project question leads to an actionable change, the answer offers **Creat
 Informational answers, failed requests and reviews with no usable findings do not offer execution. If the review used the installed Governor package, open its source checkout to continue with changes.
 
 ## Keep token usage in view
+
+In **Orca Auto**, questions about the detected tech stack or available checks can show **Checked locally · 0 model calls**. Listing checks does not run them. These answers do not count as model activity.
+
+> Change the button label from Settngs to Settings in src/label.js. Keep other text unchanged.
+
+With Ask excerpts enabled, specify the path, original text and replacement. Governor can confirm a unique top-level display string constant in an allowed JS or TS file and build the proposed plan locally if you keep the suggested scope. It checks file contents and access again before launch. Implementation still uses an agent and can consume tokens. Use **Usage by stage** to see the recorded calls once the agent starts.
+
+Ambiguous labels and extra requirements use the usual Ask flow. An explicitly selected provider takes precedence. For brief explanations and summaries Governor can narrow excerpts to two files and 2,500 characters total. Deep reviews and sensitive requests keep their existing budgets. Provider CLIs can add their own context, so smaller excerpts do not imply a fixed total token count.
 
 In **Settings**, **Tokens ↑** is visible before you enable an option. File excerpts can increase input tokens. Ultra can add work by delegating and Persistent can keep working longer. **Retry ↑** means a failed local check can lead to another AI attempt. Quota filters and agent selection do not carry a token warning.
 
@@ -97,6 +107,8 @@ Expand the review scope below the answer to see how many files Governor examined
 
 Governor filters Git entries for eligible source candidates before applying a 12,000-file limit. Images and excluded paths do not count. Larger lists prioritize named and relevant files. A partial list or a failed inventory is flagged. The excerpt budget is independent of this local file limit. English and Korean questions about security, features, debugging and refactoring can find project code.
 
+For execution, Governor checks up to nine other workspaces in the same project. Exactly nine successfully inspected peers count as complete. Additional peers, a truncated workspace list or an unreadable peer trigger review.
+
 ### Reading a review
 
 ![Sample export review with cited evidence and open questions](assets/review-en.png)
@@ -142,7 +154,7 @@ Choose **Show local model details → Allow in this workspace** to read model id
 
 Missing files and unsupported formats can leave gaps. Reads are bounded to 64 MiB per file, 112 MiB per refresh and about 6.5 seconds. The workspace list stays out of storage, Governor performance totals, AI reports and automatic routing.
 
-**Adaptive routing** uses up to 90 days of similar work in this workspace, project, role, task type and difficulty. With fewer than five qualifying first attempts it uses the usual routing rules. It considers first checks for implementation, actual ratings and delivery for replies, median time and measured token efficiency. Pins, exclusions, account restrictions, reserves and preflight checks still apply. This adjustment runs locally without an additional model call.
+**Adaptive routing** uses up to 90 days of similar work in this workspace, project, role, task type and difficulty. With fewer than five qualifying first attempts it uses the usual routing rules. It considers first checks for implementation, actual ratings and delivery for replies, median time and measured token efficiency. Pins, exclusions, account restrictions, reserves and preflight checks still apply. This adjustment runs locally without an additional model call. For questions at the same effort, Governor gives extra weight to a twofold improvement in both median response time and tokens per reply when delivery and available rating and citation evidence are at least as good. This has the least influence in Quality.
 
 The per-workspace ledger retains up to 400 calls or 216 KiB, evicting older requests together. It omits prompt and answer text, code and session titles. Keep private information out of optional local names. Saved plans and execution records retain their existing behavior described below.
 

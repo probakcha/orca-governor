@@ -174,6 +174,26 @@ export function plannerKind(goal: string, mode: Mode): Kind {
     ? 'analysis'
     : kind
 }
+
+// Keep narrow questions small without lowering review, diagnostic or
+// multi-file budgets. A short question can still be high impact.
+export function compactQuestion(goal: string) {
+  if (goal.length > 160 || /[\r\n]/.test(goal) || isReview(goal) || risky(goal)) return false
+  if (
+    complexity(kindFor(goal), goal, false) > 2 ||
+    /설계|장단점|원인|어떻게|심층|자세|상세|분석|성능|구조|유지보수|모든|전체|비교|여러|호출부|architecture|performance|detailed|in.depth|trade.?offs?|compar(?:e|ison)|all files|across|why |how (?:do|can|should)/i.test(
+      goal
+    )
+  )
+    return false
+  const paths = goal.match(/[\w./-]+\.[a-z0-9]{1,9}\b/gi)
+  return (
+    (!paths || paths.length <= 1) &&
+    /뜻|의미|한\s*줄|요약|오타|맞춤법|라벨|버튼\s*(?:이름|문구)|문구|뭐(?:야|지|예요|죠)|짧게|간단히|\b(?:what (?:is|does|are)|define|meaning|summari[sz]e|in brief|typo|caption|label|briefly)\b/i.test(
+      goal
+    )
+  )
+}
 export type RouteInput = {
   goal: string
   original?: string
@@ -213,12 +233,7 @@ export function routeFor(x: RouteInput): Route | null {
       /코드\s*(검토|리뷰)|개선.{0,10}보완|설계|code review|trade.?offs?|system design/i.test(x.goal)
     )
       raw = 3
-    else if (
-      x.planning === 'ask' &&
-      x.goal.length < 120 &&
-      /뜻|무슨 의미|한 줄|요약|what is|summari[sz]e/i.test(x.goal)
-    )
-      raw = 1
+    else if (x.planning === 'ask' && compactQuestion(x.goal)) raw = 1
   }
   const prev = tiers.indexOf(x.retry?.effort || '')
   const target = Math.min(

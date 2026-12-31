@@ -218,7 +218,7 @@ export async function verifyLogin(agent: string, login: Login, run: Probe) {
         first: request({
           id: 1,
           method: 'initialize',
-          params: { clientInfo: { name: 'governor', title: 'Governor', version: '6.0.0' } }
+          params: { clientInfo: { name: 'governor', title: 'Governor', version: '6.1.0' } }
         }),
         next: (msg) => {
           if (msg.id === 1 && !initialized && sameHome(object(msg.result).codexHome, env.CODEX_HOME)) {

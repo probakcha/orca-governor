@@ -377,6 +377,9 @@ function discoverChecks(
   if (tools.length) ctx.tools = tools
 }
 
+// The host and Git must apply the same inclusive limit. Only the host sees
+// the full list before resolving paths, including peers outside this window.
+export const peerLimit = 9
 export async function contextFor(
   s: Source,
   others: Source[],
@@ -475,9 +478,9 @@ export async function contextFor(
         .update(branch)
         .update(JSON.stringify(stamps))
         .digest('hex')
-      ctx.incomplete ||= current.large || otherPaths.length > 8
+      ctx.incomplete ||= current.large || otherPaths.length > peerLimit
       const peer = await Promise.all(
-        otherPaths.slice(0, 9).map(async (a) => {
+        otherPaths.slice(0, peerLimit).map(async (a) => {
           try {
             const info = await dirty(await directory(a.path, root, signal), a.path, signal)
             if (info.large) ctx.incomplete = true

@@ -5,6 +5,7 @@ import { complexity, kindFor, risky } from './router.ts'
 import { isReview } from './intent.ts'
 import { lineDigest } from './review.ts'
 import type { Review } from './review.ts'
+import type { QuickEdit } from './quick.ts'
 
 const readOnlyPattern =
   /(?:점검|확인|검토|보고|분석|질문|제안|설명|조사|답변|읽기|계획)(?:만|해\s*보기만|\s*전용)|(?:수정|변경|작성|실행|구현|편집|건드리|손대|고치|작업|코드|파일|바꾸).{0,24}(?:하지\s*(?:않|말|마)|지\s*(?:않|말|마)|금지|없이|제외|안\s*(?:함|해))|변경이?\s*없|읽기\s*전용|\b(?:read[- ]?only|(?:review|report|check|inspect|analy[sz]e|plan|suggestions?|explain) only|(?:only|just) (?:review|report|check|inspect|analy[sz]e|plan|suggest|explain)|(?:do not|don't|never|no|without|avoid)\s+(?:[a-z]+\s+){0,3}(?:edits?|editing|changes?|changing|touch|write|writing|implement\w*|modify\w*|modifications?|code|files?|run|execute|executing|fix\w*))\b/i
@@ -22,23 +23,24 @@ export const publicLeads = (leads: Lead[]) =>
     highRisk,
     refs: refs.map((r) => r.path + ':' + r.line)
   }))
-export function nextSuggestion(p: Preview, review: Review) {
+export function nextSuggestion(p: Preview, review: Review, edit?: QuickEdit) {
   const { goal, answer, traceId, plannerRoute, note } = p.plan
   const c = p.context
   if (
     p.mode !== 'ask' ||
-    !traceId ||
-    !plannerRoute ||
+    (!(traceId && plannerRoute) && !(edit && review.enabled && p.plan.localCheck)) ||
     note ||
     !answer.trim() ||
     review.origin !== 'workspace' ||
-    c.choices?.length ||
-    c.concurrent
+    c.choices?.length
   )
     return
   const assessment = review.assessment
   const leads: Lead[] = []
-  if (assessment) {
+  if (edit) {
+    if (injection.test(edit.lead.title) || hasReadOnlyScope(goal) || risky(goal)) return
+    leads.push(edit.lead)
+  } else if (assessment) {
     // Refuted claims and disputed rechecks are never executable suggestions.
     for (const item of assessment.items) {
       if (
@@ -73,17 +75,23 @@ export function nextSuggestion(p: Preview, review: Review) {
   const readOnly = hasReadOnlyScope(goal)
   const highRisk = risky(goal)
   const cautious = readOnly || highRisk || c.incomplete || complexity(kindFor(goal), goal, highRisk) > 2
-  const instruction = leads.length
+  const instruction = edit
     ? say(
         p.lang,
-        '선택한 항목을 현재 코드와 호출부에서 다시 확인하고, 실제로 재현되는 문제만 수정한 뒤 관련 검사를 실행한다. 근거가 부족한 항목은 그대로 두고 이유를 보고한다.',
-        'Recheck the selected findings against current code and callers. Fix only reproduced problems and run relevant checks. Leave unsupported claims unchanged and explain why.'
+        '확인한 문구 한 곳만 수정하고 다른 문구와 동작이 유지되는지 검증한다.',
+        'Update only the confirmed label and verify that other text and behavior stay unchanged.'
       )
-    : say(
-        p.lang,
-        '아래 질문에서 요청한 변경만 구현하고 기존 동작과 결과를 검증한다.',
-        'Implement only the requested change in the question below. Verify the result and existing behavior.'
-      )
+    : leads.length
+      ? say(
+          p.lang,
+          '선택한 항목을 현재 코드와 호출부에서 다시 확인하고, 실제로 재현되는 문제만 수정한 뒤 관련 검사를 실행한다. 근거가 부족한 항목은 그대로 두고 이유를 보고한다.',
+          'Recheck the selected findings against current code and callers. Fix only reproduced problems and run relevant checks. Leave unsupported claims unchanged and explain why.'
+        )
+      : say(
+          p.lang,
+          '아래 질문에서 요청한 변경만 구현하고 기존 동작과 결과를 검증한다.',
+          'Implement only the requested change in the question below. Verify the result and existing behavior.'
+        )
   if (goal.length + instruction.length + 65 > 6000) return
   return { instruction, readOnly, cautious, leads }
 }
@@ -91,6 +99,7 @@ export function nextSuggestion(p: Preview, review: Review) {
 type Owner = { key: string; panel: string; branch: string }
 type Receipt = Owner &
   NonNullable<ReturnType<typeof nextSuggestion>> & {
+    edit?: QuickEdit
     root?: string
     run: string
     goal: string
@@ -98,7 +107,13 @@ type Receipt = Owner &
     until: number
     lang: Lang
   }
-export type Transition = { goal: string; follow: FollowUp; root?: string; direct: boolean }
+export type Transition = {
+  goal: string
+  follow: FollowUp
+  root?: string
+  direct: boolean
+  edit?: QuickEdit
+}
 
 function readyForDirect(cautious: boolean, leads: Lead[]) {
   return !cautious && leads.length <= 1 && leads.every((l) => l.grounded && !l.highRisk)
@@ -112,15 +127,16 @@ export class NextSteps {
       if ((r.key === key && (!panel || r.panel === panel)) || r.until <= Date.now())
         this.receipts.delete(id)
   }
-  offer(owner: Owner, p: Preview, review: Review, b: Book) {
+  offer(owner: Owner, p: Preview, review: Review, b: Book, edit?: QuickEdit) {
     this.clear(owner.key, owner.panel)
-    const suggestion = nextSuggestion(p, review)
+    const suggestion = nextSuggestion(p, review, edit)
     if (!suggestion || b.run?.recovery || b.run?.phase === 'unknown') return
     const token = randomUUID()
     this.receipts.set(token, {
       ...owner,
       ...suggestion,
-      flow: p.plan.traceId!,
+      edit,
+      flow: p.plan.traceId || randomUUID(),
       lang: p.lang,
       goal: p.plan.goal,
       root: p.context.root,
@@ -160,12 +176,20 @@ export class NextSteps {
       r.goal
     ].join('\n')
     const readOnly = r.readOnly || (instruction !== r.instruction && hasReadOnlyScope(instruction))
-    const follow: FollowUp = { flow: r.flow, from: 'ask', readOnly, leads }
+    const follow: FollowUp = {
+      flow: r.flow,
+      from: 'ask',
+      readOnly,
+      leads,
+      ...(r.edit ? { localOrigin: true as const } : {})
+    }
+    const unchanged = instruction === r.instruction && readyForDirect(r.cautious, leads)
     return {
       goal,
       follow,
       root: r.root,
-      direct: mode === 'auto' && instruction === r.instruction && readyForDirect(r.cautious, leads)
+      direct: mode === 'auto' && unchanged,
+      edit: unchanged ? r.edit : undefined
     }
   }
 }

@@ -64,7 +64,29 @@ let policy = { ...defaults },
   askDelete = false
 let changedTimer,
   workspaceEventId,
+  activitySerial = 0,
+  occupied = false,
   refreshSerial = 0
+const activityHint = () =>
+  t(
+    '다른 에이전트가 작업 중입니다. 지금은 계획을 세우고, 작업이 끝나면 직접 실행하세요.',
+    'Another agent is working here. You can plan now and run when it finishes.'
+  )
+// Treat status events as hints only. A terminal completing does not mean
+// the other writers have finished. The worker checks again before launch.
+async function updateActivity() {
+  const current = snapshot
+  if (!current) return
+  const id = ++activitySerial
+  try {
+    const state = await request('workspaceActivity')
+    if (current !== snapshot || id !== activitySerial || !Number.isInteger(state?.concurrent)) return
+    occupied = state.concurrent > 0
+    updateControls()
+  } catch {
+    // Keep the last known state. A refresh or the next event can retry.
+  }
+}
 function errorText(code) {
   const map = {
     RECORDS_UNAVAILABLE: [
@@ -150,8 +172,8 @@ function errorText(code) {
       'Workspace changed. Rebuild the plan.'
     ],
     BUSY: [
-      '다른 에이전트가 작업 중이거나 변경 경로가 겹쳐요. 다시 계획하세요.',
-      'Another agent or a shared file is active. Re-plan after resolving it.'
+      '다른 에이전트가 작업 중이거나 변경 경로가 겹칩니다. 작업이 끝나고 충돌이 해소되면 다시 시도하세요.',
+      'Another agent is active or files overlap. Try again once the workspace is clear.'
     ],
     STALE_RETRY: [
       '재시도 기한이 지났거나 자료·모델·설정이 변경되어 보내지 않았어요. 질문을 다시 확인해 주세요.',
@@ -223,6 +245,10 @@ function updateControls() {
   $('count').textContent = count ? count.toLocaleString() + ' / 6,000' : ''
   $('submit').disabled = $('enhance').disabled =
     !ready || busy || !!groupEdit || active() || !!book.damage || count < 2
+  const hold = occupied && mode === 'auto'
+  if (hold) $('submit').disabled = true
+  $('autoHold').hidden = !hold
+  $('autoHold').textContent = hold ? activityHint() : ''
   $('options').disabled = !!groupEdit || !snapshot || busy
   $('groups')
     .querySelectorAll('button,select,input')
@@ -245,7 +271,17 @@ function updateControls() {
     .forEach((a) => (a.disabled = busy || active() || a.hasAttribute('data-unavailable')))
   $('work')
     .querySelectorAll('button:not([data-action="stop"])')
-    .forEach((a) => (a.disabled = busy || !!groupEdit))
+    .forEach((a) => (a.disabled = busy || !!groupEdit || (occupied && a.dataset.action === 'execute')))
+  const note = $('work').querySelector('[data-activity-note]')
+  if (note) {
+    note.hidden = !occupied
+    note.textContent = occupied
+      ? t(
+          '다른 에이전트가 작업 중입니다. 작업이 끝나면 이 계획으로 실행을 요청할 수 있습니다.',
+          'Another agent is working here. You can run this plan when it finishes.'
+        )
+      : ''
+  }
   $('modes')
     .querySelectorAll('button')
     .forEach((a) => (a.disabled = busy))
@@ -304,13 +340,10 @@ function renderBase() {
                   'Read-only review. One extra check only for a high-impact issue with new evidence.'
                 )
               : t(
-                  '관련 코드와 문서 일부를 백그라운드에서 읽기 전용으로 검토합니다.',
-                  'Reviews relevant excerpts in the background with read-only instructions.'
+                  '필요할 때 관련 발췌를 백그라운드에서 읽기 전용으로 검토합니다.',
+                  'When needed, reviews relevant excerpts in the background with read-only access.'
                 )
-            : t(
-                '파일 내용은 제외하고 백그라운드에서 질문합니다.',
-                'Asks in the background without file contents.'
-              ))
+            : t('파일 내용은 제외하고 질문합니다.', 'Asks without file contents.'))
       : assistant +
         ' · ' +
         (mode === 'plan'
@@ -1145,7 +1178,8 @@ function syncNext() {
   if (showingAnswer())
     nextView.sync(
       answerStep,
-      busy || !ready || !!groupEdit || active() || !!book.damage || answerStep.input !== $('goal').value
+      busy || !ready || !!groupEdit || active() || !!book.damage || answerStep.input !== $('goal').value,
+      occupied
     )
 }
 function dropNext() {
@@ -1197,6 +1231,7 @@ function restoreAnswer() {
   $('transient').scrollIntoView?.({ block: 'nearest' })
 }
 async function nextAction(type) {
+  if (type === 'auto' && occupied) return
   const step = answerStep
   if (
     !showingAnswer() ||
@@ -1239,6 +1274,15 @@ $('transient').addEventListener('input', (event) => {
   syncNext()
 })
 function usageLink(p) {
+  if (p.plan.localCheck || (p.plan.followUp?.localOrigin && !p.plan.traceId))
+    return (
+      '<small class="muted">' +
+      t('로컬 확인 · 모델 호출 0회', 'Checked locally · 0 model calls') +
+      '</small>'
+    )
+  return stageLink(p)
+}
+function stageLink(p) {
   const id = p.plan.followUp?.flow || p.plan.traceId
   return id
     ? '<button class="bare ig-link" data-usage="' +
@@ -1278,9 +1322,10 @@ function revisionNotes(run) {
       .join('\n')
   )
 }
-function plannerDetails(p) {
+function plannerDetails(p, includeUsage = true) {
   const r = p.plan.plannerRoute
-  if (!r) return usageLink(p)
+  const usage = includeUsage ? usageLink(p) : ''
+  if (!r) return usage
   const title = [t('계획 도우미', 'Planner'), r.name, r.model, r.effort].filter(Boolean).join(' · ')
   const notes = projectNotes(p)
   const meta = notes.length
@@ -1288,7 +1333,7 @@ function plannerDetails(p) {
     : p.plan.material
       ? '<p class="muted note">' + t('파일 본문 제외', 'No file contents included') + '</p>'
       : ''
-  return fold(title, drawRoute(r, p.plan.background) + meta) + usageLink(p)
+  return fold(title, drawRoute(r, p.plan.background) + meta) + usage
 }
 function tasks(p, done = 0) {
   return p.tasks
@@ -1318,15 +1363,17 @@ function renderPreview(p) {
       button('back-answer', t('← 답변으로', '← Back to answer'), 'bare') +
       '</div>'
     : ''
-  const scope = follow?.leads.length
-    ? fold(t('선택한 작업', 'Selected scope') + ' · ' + follow.leads.length, items(selectedScope(p)))
-    : ''
+  const scope =
+    follow?.leads.length && !p.plan.localCheck
+      ? fold(t('선택한 작업', 'Selected scope') + ' · ' + follow.leads.length, items(selectedScope(p)))
+      : ''
   return `<div class="box">${back}<div class="line wrap spread"><h2>${q ? t('결정이 필요해요', 'One decision') : t('실행 계획', 'Execution plan')}</h2>${tag(p.plan.source === 'local' ? t('로컬 규칙', 'Local rules') : names[p.plan.source] || p.plan.source)}</div>
  ${p.context.root ? '<p class="muted note">' + esc(t('대상 폴더 · ', 'Target folder · ') + p.context.root) + '</p>' : ''}
  ${plannerDetails(p)}${scope}
- <p class="pre">${esc(p.plan.brief)}</p>
+ ${p.plan.localCheck && p.tasks.length === 1 && p.plan.brief === p.tasks[0].work ? '' : '<p class="pre">' + esc(p.plan.brief) + '</p>'}
  ${q ? `<div class="notice">${esc(q)}</div><textarea id="answer" rows="2" placeholder="${t('원하는 결과를 적어주세요.', 'Specify the outcome.')}"></textarea>` : ''}
- ${p.reviews.map((x) => msg(x)).join('')}${p.blocks.map((x) => msg(x, true)).join('')}
+  ${p.reviews.map((x) => msg(x)).join('')}${p.blocks.map((x) => msg(x, true)).join('')}
+  <p data-activity-note role="status" class="muted note" hidden></p>
  ${q ? '' : tasks(p) + fold(t('완료 조건', 'Acceptance checks'), items(p.plan.acceptance), true)}
  <p class="muted note">${t('순차 실행', 'Sequential')} · ${esc(p.policy.limit)}${t('회 한도', ' launch limit')} · ${esc(p.policy.check === 'diff' && !p.context.git ? t('보고 검토', 'Review report') : commands[p.policy.check])}</p>
  ${fold(t('계획 수정', 'Revise plan'), `<textarea id="revision" rows="3" placeholder="${t('유지하거나 바꿀 내용을 적어주세요.', 'Describe changes to the plan.')}"></textarea><div class="line end">${button('revise', t('반영하기', 'Revise'), 'bare')}</div>`)}
@@ -1413,8 +1460,8 @@ function renderRun(r) {
  <div class="runmeter">${meter((n / p.tasks.length) * 100)}</div>
  <h3>${r.index + 1} / ${p.tasks.length} · ${esc(p.tasks[r.index].title)}</h3>${drawRoute(r.route)}
  <p class="note">${esc(r.status)}</p>
- ${p.plan.followUp ? usageLink(p) : ''}
- ${revised}${evidence ? fold(t('결과와 검증', 'Evidence'), evidence, !active() && !canResume) : ''}${checkpoint}${fold(t('단계와 완료 조건', 'Steps & acceptance'), plannerDetails(p) + tasks(p, n) + items(p.plan.acceptance))}
+ ${p.plan.followUp ? (r.launches ? stageLink(p) : usageLink(p)) : ''}
+ ${revised}${evidence ? fold(t('결과와 검증', 'Evidence'), evidence, !active() && !canResume) : ''}${checkpoint}${fold(t('단계와 완료 조건', 'Steps & acceptance'), plannerDetails(p, !p.plan.followUp) + tasks(p, n) + items(p.plan.acceptance))}
  ${fold(t('실행 기록', 'Activity'), log + `<small>${esc(r.session || r.handle)}</small>`)}
  ${!book.preview && book.remainingChecks?.length && r.phase === 'failed' && !r.recovery ? '<div class="section"><p class="note">' + esc(t('새 계획의 실행 한도로 실패한 검사만 다시 다룹니다. ', 'A new plan and launch budget will cover only failed checks. ') + book.remainingChecks.join(', ')) + '</p>' + button('fix-remaining', t('보완 계획 세우기', 'Plan remaining fixes'), 'primary') + '</div>' : ''}
  <div class="line wrap end section">${button('report', t('보고서 저장', 'Save report'), 'bare')}
@@ -1473,8 +1520,9 @@ function reviewDetails(p, trace) {
         : c.root || snapshot.workspace.label
   const helpers = names[p.plan.source]
   const checked = trace.files.length
-  const caption =
-    checked && helpers
+  const caption = trace.local
+    ? t('확인 근거', 'Local evidence')
+    : checked && helpers
       ? t('참고한 파일 ' + checked + '개', checked + ' source files')
       : checked
         ? t('검토용으로 준비한 파일 ' + checked + '개', checked + ' files prepared for review')
@@ -1548,7 +1596,7 @@ function reviewDetails(p, trace) {
           esc(t('JS·TS 구문 분석 ' + trace.parsed + '개', trace.parsed + ' JS/TS files parsed')) +
           '</p>'
         : '') +
-      (checked ? items(trace.files) : '<p>' + esc(note) + '</p>') +
+      (checked ? items(trace.files) : note ? '<p>' + esc(note) + '</p>' : '') +
       (recheck ? '<p class="muted note">' + esc(recheck) + '</p>' : '') +
       (tools.length
         ? '<p class="muted note">' +
@@ -1609,6 +1657,7 @@ async function handle(fn) {
   try {
     await fn()
   } catch (e) {
+    if (e.message === 'BUSY') void updateActivity()
     error(e)
   } finally {
     controller = null
@@ -1638,6 +1687,8 @@ async function refresh(fresh = false) {
     }
     s.groups ||= emptyGroups()
     if (s.workspace.contextId) workspaceEventId = s.workspace.contextId
+    ++activitySerial
+    occupied = s.context.concurrent > 0
     snapshot = s
     book = s.book
     renderBase()
@@ -1679,6 +1730,7 @@ async function readBook() {
   }
 }
 async function runPreview(p, reviewed) {
+  if (occupied) return
   if (
     reviewed &&
     (effectiveGoal() !== p.plan.goal ||
@@ -1787,6 +1839,9 @@ async function compose(type, retry, transition = {}) {
   if (!reply) return
   insights.invalidate()
   const { preview: p, trace, providers, refreshUsage } = reply
+  // A long answer may outlast another agent. Never re-enable a writer
+  // from the original snapshot or launch it in response to a status event.
+  if (occupied || p.context.concurrent) void updateActivity()
   if (refreshUsage) void updatePlannerUsage().catch(() => {})
   if (providers) {
     snapshot.providers = providers
@@ -2196,11 +2251,20 @@ bridge.plugin.on('governor.update', (event) => {
   clearTimeout(changedTimer)
   changedTimer = setTimeout(() => readBook().catch(error), 180)
 })
+bridge.on('agent.status.changed', (event) => {
+  const workspace = event.workspaceListId || event.workspaceId
+  if (!workspace || workspace === workspaceEventId) void updateActivity()
+})
+window.addEventListener('focus', () => {
+  if (occupied || showingAnswer() || book.preview) void updateActivity()
+})
 bridge.on('workspace.changed', (event) => {
   const key = event.context?.workspaceId || ''
   if (key !== workspaceEventId && workspaceEventId !== undefined) {
     controller?.abort()
     ++epoch
+    ++activitySerial
+    occupied = false
     snapshot = null
     book = {}
     endGroups()
@@ -2212,7 +2276,7 @@ bridge.on('workspace.changed', (event) => {
     showExtra()
     renderBase()
     void refresh()
-  }
+  } else if (snapshot && key === workspaceEventId) void updateActivity()
   workspaceEventId = key
 })
 async function init() {

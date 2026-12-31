@@ -228,12 +228,14 @@ test('AI cannot remove a risk classification or pass arbitrary verification comm
   assert.deepEqual(initialBook().history, [])
   assert.ok(!redact('password=do-not-record').includes('do-not-record'))
 })
-test('preflight identifies conflicts, active writers, and dirty changes', () => {
+test('preflight retains conflicts and dirty changes without persisting a temporary agent block', () => {
   const p = prepare(
     { ...input, context: { ...context, concurrent: 1, dirty: ['a.ts'], overlap: ['a.ts'] } },
     base
   )
-  assert.equal(p.blocks.length, 2)
+  assert.equal(p.blocks.length, 1)
+  assert.equal(p.context.concurrent, 1)
+  assert.ok(p.blocks[0].includes('a.ts'))
   assert.ok(p.reviews.length)
 })
 test('accepts current and older agent launch envelopes without guessing terminal ids', () => {

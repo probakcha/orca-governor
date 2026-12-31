@@ -266,6 +266,33 @@ export function adjustment(all: Experience, target: Rank, strategy: Policy) {
     if (duration && row.medianMs)
       score += ratio(duration, row.medianMs) * (strategy === 'quality' ? 0.5 : 1.5)
   }
+  // A single long review or an unmetered provider cannot justify a change.
+  // Break close ties only if the same peer repeatedly uses less time AND
+  // fewer tokens at matching effort without worse observed quality.
+  const slower =
+    target.role === 'ask' &&
+    row.replies >= minSamples &&
+    row.medianMs != null &&
+    row.medianMs > 0 &&
+    row.perReply != null &&
+    balancedPeers.some(
+      (other) =>
+        other.effort === row.effort &&
+        other.medianMs != null &&
+        other.medianMs > 0 &&
+        other.medianMs * 2 <= row.medianMs! &&
+        other.perReply != null &&
+        other.perReply > 0 &&
+        other.perReply * 2 <= row.perReply! &&
+        other.replies / other.calls >= row.replies / row.calls &&
+        (!row.rated ||
+          (other.rated >= minSamples && other.positive / other.rated >= row.positive / row.rated)) &&
+        (!row.reviewTask ||
+          (row.reviewSamples >= minSamples &&
+            other.reviewSamples >= minSamples &&
+            other.citationFaults / other.reviewSamples <= row.citationFaults / row.reviewSamples))
+    )
+  if (slower) score -= strategy === 'quality' ? 0.5 : strategy === 'economy' ? 3 : 2
   // A launch assignment can be an alias. It has less influence than a
   // provider-confirmed identity and is always labelled separately.
   const confidence = 0.35 + (0.65 * row.recorded) / row.calls

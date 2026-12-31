@@ -390,6 +390,43 @@ test('Routing and recommendations compare sufficient samples only within a role,
   const cheap = good.map(() => impl({ model: 'cheap', usage: { source: 'session', total: 75 } }))
   assert.equal(recommendations([...cheap, ...good])[0].type, 'tokens')
 })
+test('Ask compares sustained latency and token differences only at comparable quality and effort', () => {
+  const samples = Array.from({ length: 5 }, () =>
+    row({ ms: 140000, usage: { source: 'provider', model: 'example', total: 41000 } })
+  )
+  const target = {
+    agent: 'codex',
+    model: 'example',
+    effort: 'medium',
+    role: 'ask' as const,
+    kind: 'build' as const,
+    depth: 2
+  }
+  const compare = (change: Partial<Activity>, count = 5, base = samples) => {
+    const alternatives = Array.from({ length: count }, () =>
+      row({
+        model: 'other',
+        ms: 60000,
+        usage: { source: 'provider', model: 'other', total: 16000 },
+        ...change
+      })
+    )
+    return adjustment(experience([...base, ...alternatives], area), target, 'balanced')?.value ?? 0
+  }
+  assert.equal(compare({}, 4), 0)
+  const equalDepth = compare({})
+  assert.ok(equalDepth < compare({ effort: 'low' }))
+  assert.ok(equalDepth < compare({ usage: undefined }))
+  assert.ok(equalDepth < compare({ ms: 120000 }))
+  assert.ok(
+    equalDepth <
+      compare(
+        { feedback: -1 },
+        5,
+        samples.map((r) => ({ ...r, feedback: 1 }))
+      )
+  )
+})
 test('History influences a tie within the allowed catalog and never overrides a pin or a blocked provider', () => {
   const history = experience(
     Array.from({ length: 9 }, () => [

@@ -76,7 +76,7 @@ export function preservedConditions(goal: string) {
   const clauses = goal
     .split(/[\n;。!?]|[.](?=\s|$)|[，,](?=\s)/)
     .map((s) => s.trim())
-    .filter(Boolean)
+    .filter((s) => !!s && s !== '원래 질문과 유지할 조건' && s !== 'Original question and constraints')
   return [
     ...new Set(
       clauses.filter(

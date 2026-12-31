@@ -14,6 +14,7 @@ import {
   discover,
   fromWorkspaceList,
   localSource,
+  peerLimit,
   verify,
   binary
 } from './local.ts'
@@ -22,6 +23,7 @@ import { groupKey, normalizeGroups, selection } from './accounts.ts'
 import { LaunchGate, checkPolicy, hostBusy } from './gate.ts'
 import type { Port } from './engine.ts'
 import { draft, prepare, localPlan } from './planning.ts'
+import { editPlan, factRequest, labelRequest, quickAnswer } from './quick.ts'
 import { targetedCheck, applyCheck, renderReview } from './findings.ts'
 import type { Recheck } from './findings.ts'
 import { ranges } from './evidence.ts'
@@ -205,6 +207,11 @@ export default function activate(orca: OrcaWorkerApi) {
     } else if (running.delete(key)) signal()
     orca.panels.post('governor.update', { workspace: key })
   }
+  const concurrent = async (s: Source) => {
+    const { agents } = await orca.host.call('agents.list', { workspaceId: s.id })
+    return agents.filter((a) => a.state === 'working' || a.state === 'waiting' || a.state === 'blocked')
+      .length
+  }
   const port: Port = {
     providers: (s) => getProviders(s, true),
     verifyPolicy: async (s, p) => {
@@ -279,15 +286,19 @@ export default function activate(orca: OrcaWorkerApi) {
     },
     call: (s, args) => cli(s.path, args, args[1] === 'launch' ? 50000 : 10000),
     context: async (s, goal, readOnly, cancellation) => {
-      const rows = await all()
+      const workspaces = await orca.host.call('workspace.list')
+      const rows = fromWorkspaceList(workspaces)
       if (!rows.some((w) => w.id === s.id && w.path === s.path && str(w.branch, 90) === s.branch))
         throw new Error('FOCUS_CHANGED')
-      const agents = await orca.host.call('agents.list', { workspaceId: s.id })
-      const neighbors = rows.filter((w) => s.project && w.id !== s.id && w.projectId === s.project)
-      const peers = await Promise.all(neighbors.slice(0, 9).map((w) => localSource(w).catch(() => null)))
-      const busy = agents.agents.filter(
-        (a) => a.state === 'working' || a.state === 'waiting' || a.state === 'blocked'
-      ).length
+      const neighbors = readOnly
+        ? []
+        : rows.filter(
+            (w) => s.project && w.id !== s.id && w.projectId === s.project && w.path !== s.path
+          )
+      const [busy, peers] = await Promise.all([
+        concurrent(s),
+        Promise.all(neighbors.slice(0, peerLimit).map((w) => localSource(w).catch(() => null)))
+      ])
       const ctx = await contextFor(
         s,
         peers.filter((v) => v !== null),
@@ -300,7 +311,10 @@ export default function activate(orca: OrcaWorkerApi) {
         if (key !== fingerprint(s) && claim.project === projectOf(s))
           ctx.overlap = [...new Set([...ctx.overlap, ...claim.files])]
       }
-      ctx.incomplete = ctx.incomplete || peers.some((v) => v === null)
+      ctx.incomplete ||=
+        (!!s.project && !readOnly && workspaces.truncated) ||
+        neighbors.length > peerLimit ||
+        peers.some((v) => v === null)
       return ctx
     },
     verify: async (s, ctx, p) => {
@@ -406,6 +420,12 @@ export default function activate(orca: OrcaWorkerApi) {
       providers:
         data.fast === true ? cache.get(key)?.data || [] : await getProviders(s, data.refresh === true)
     }
+  })
+  on('workspaceActivity', async (x) => {
+    const key = str(x.workspace)
+    if (!key) throw Error('FOCUS_CHANGED')
+    const s = await focused(key)
+    return { concurrent: await concurrent(s) }
   })
   on('catalog', async (x) => {
     const s = await focused(str(x.workspace))
@@ -620,14 +640,29 @@ export default function activate(orca: OrcaWorkerApi) {
       if (x.retry !== undefined && (mode !== 'ask' || analyze)) throw Error('STALE_RETRY')
       const retry = x.retry === undefined ? undefined : retries.take(key, panel, x.retry)
       if (!analyze) retries.clear(key)
-      const [context, providers, config] = await Promise.all([
+      const canCheck =
+        mode === 'ask' &&
+        !analyze &&
+        !retry &&
+        policy.planner === 'auto' &&
+        !!(factRequest(goal) || (policy.askCode && labelRequest(goal)))
+      const checkingLabel =
+        !!transition?.edit && (policy.planner === 'auto' || policy.planner === 'local')
+      const [context, catalog, config, saved] = await Promise.all([
         port.context(s, goal, mode === 'ask', signal),
-        !needsWriter && policy.planner === 'local' ? [] : getProviders(s, policy.planner !== 'local'),
-        groups(s)
+        // The panel just fetched the catalog. Use it for initial ranking in
+        // Ask. The account gate checks live identity and quota before sending.
+        canCheck || (!needsWriter && policy.planner === 'local')
+          ? undefined
+          : getProviders(s, (needsWriter && policy.planner !== 'local' && !checkingLabel) || !!retry),
+        groups(s),
+        orca.storage.get('prefs.' + key).then(object)
       ])
+      // A plan is read-only. A busy workspace can still review the goal now
+      // and explicitly start later, subject to fresh launch checks.
+      if (mode === 'auto' && context.concurrent) throw Error('BUSY')
       if (transition) {
         if (transition.root !== context.root || context.choices?.length) throw Error('STALE_NEXT')
-        if (context.concurrent) throw Error('BUSY')
         await verifyLeads(s.path, transition.follow.leads, signal)
       }
       if ((x.groupRevision || '') !== config.revision) throw Error('GROUP_CHANGED')
@@ -635,6 +670,37 @@ export default function activate(orca: OrcaWorkerApi) {
       const group = selection(config)
       if (group) policy.pool = group
       if (needsWriter) await checkConsent(s, policy)
+      const allowCode = object(x.policy).askCode === true && saved.askCode !== false
+      if (canCheck) {
+        const found = await quickAnswer(s.path, goal, context, lang, allowCode, signal)
+        if (found) {
+          const { edit, answer } = found
+          if (edit) {
+            await verifyLeads(s.path, [edit.lead], signal)
+            if (object(await orca.storage.get('prefs.' + key)).askCode === false)
+              throw Error('REVIEW_REQUIRED')
+          }
+          await focused(key)
+          checkPolicy(policy, await groups(s))
+          if (signal.aborted) throw Error('ABORTED')
+          const preview = prepare(
+            { goal, mode, lang, policy, context, providers: [], source: s, stats: b.stats },
+            { ...localPlan(goal, context, lang), answer, localCheck: true }
+          )
+          const review = { origin: 'workspace' as const, enabled: allowCode, files: [] }
+          return {
+            preview,
+            trace: {
+              ...reviewTrace(review),
+              local: true,
+              files: edit ? [edit.path + ':' + edit.lead.refs[0].line] : []
+            },
+            next: edit ? steps.offer(owner, preview, review, b, edit) : undefined
+          }
+        }
+      }
+      const providers = catalog ?? (policy.planner === 'local' ? [] : await getProviders(s))
+      const localEdit = checkingLabel ? transition?.edit : undefined
       const health = plannerHealth(key)
       const learned = await journal.learn(key, context.root, health)
       const aggregate = analyze
@@ -642,9 +708,10 @@ export default function activate(orca: OrcaWorkerApi) {
         : []
       if (analyze && !aggregate.length) throw Error('NO_INSIGHTS')
       const analysisPrompt = analyze ? reportPrompt(aggregate, lang) : ''
-      const files = transition?.direct
-        ? new Map<string, string>()
-        : await plannerFiles(s, providers, policy.planner, policy.blocked)
+      const files =
+        transition?.direct || localEdit
+          ? new Map<string, string>()
+          : await plannerFiles(s, providers, policy.planner, policy.blocked)
       const eligible = providers.filter((p) => files.has(p.id))
       const planningProviders = retry ? retryCatalog(eligible, retry.target) : eligible
       const planner = plannerRoute({
@@ -678,19 +745,9 @@ export default function activate(orca: OrcaWorkerApi) {
         await journal.reuse(key, cached.id)
         return { answer: cached.answer, route: cached.route, id: cached.id, cached: true }
       }
-      const saved = object(await orca.storage.get('prefs.' + fingerprint(s)))
       const reading =
         mode === 'ask' && !analyze
-          ? await reviewFor(
-              s,
-              context,
-              goal,
-              x.policy != null &&
-                object(x.policy).askCode === true &&
-                saved.askCode !== false &&
-                !!planner,
-              signal
-            )
+          ? await reviewFor(s, context, goal, allowCode && !!planner, signal)
           : mode !== 'ask'
             ? {
                 context,
@@ -918,32 +975,35 @@ export default function activate(orca: OrcaWorkerApi) {
         }
       }
       try {
-        preview = transition?.direct
-          ? prepare(params, localPlan(goal, context, lang))
-          : matching
-            ? prepare(params, memo.plan)
-            : await draft(params, signal, async (source, selected, prompt) =>
-                askAvailable({
-                  route: selected,
-                  health,
-                  sent: () => !!attempt.row,
-                  switched: () => switched,
-                  aborted: () => !alive || signal.aborted,
-                  alternative:
-                    analyze || retry
-                      ? undefined
-                      : async (first) => {
-                          await safe()
-                          const updated = await getProviders(s, true)
-                          const eligible = updated.filter(
-                            (a) =>
-                              files.has(a.id) && (!reading?.review.files.length || a.id === first.agent)
-                          )
-                          return plannerRoute({ ...params, providers: eligible, health })
-                        },
-                  send: (route) => send(source, route, prompt, attempt)
-                })
-              )
+        preview = localEdit
+          ? prepare(params, editPlan(localPlan(goal, context, lang), localEdit, lang))
+          : transition?.direct
+            ? prepare(params, localPlan(goal, context, lang))
+            : matching
+              ? prepare(params, memo.plan)
+              : await draft(params, signal, async (source, selected, prompt) =>
+                  askAvailable({
+                    route: selected,
+                    health,
+                    sent: () => !!attempt.row,
+                    switched: () => switched,
+                    aborted: () => !alive || signal.aborted,
+                    alternative:
+                      analyze || retry
+                        ? undefined
+                        : async (first) => {
+                            await safe()
+                            const updated = await getProviders(s, true)
+                            const eligible = updated.filter(
+                              (a) =>
+                                files.has(a.id) &&
+                                (!reading?.review.files.length || a.id === first.agent)
+                            )
+                            return plannerRoute({ ...params, providers: eligible, health })
+                          },
+                    send: (route) => send(source, route, prompt, attempt)
+                  })
+                )
         const review = reading?.review
         const assessment = review?.assessment
         const original = preview.plan.plannerRoute

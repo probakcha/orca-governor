@@ -15,6 +15,7 @@ import { checkNames, list, object, say, str } from './types.ts'
 import type { Context, Lang, Source, Material, Lead } from './types.ts'
 
 import { isReview } from './intent.ts'
+import { compactQuestion } from './router.ts'
 import { packEvidence, ranges, numbered } from './evidence.ts'
 import type { Assessment } from './findings.ts'
 import type { Candidate, Excerpt, ReviewEvidence } from './evidence.ts'
@@ -76,7 +77,7 @@ export async function ownPackage() {
 
 const sensitive =
   /(?:\b(?:sk-|gh[pousr]_|github_pat_|xox[baprs]-|AKIA|ASIA|AIza|glpat-)[\w-]{8,}|\beyJ[\w-]{10,}\.[\w-]+\.|(?:[\w+.-]+):\/\/[^\s/]+@|\bbearer\s+[\w.-]{6,}|(?:token|pass(?:word|wd)|secret|api[_-]?key|authorization|cookie|access[_-]?key|database[_-]?url|connection[_-]?string|private[_-]?key)["']?\s*[:=]\s*["'\x60]?[^\s;,]{2,}|[\w.+-]+@[\w.-]+\.[a-z]{2,}|\b[A-Za-z0-9+/=_-]{48,}\b|(?:[A-Z]:[\\/]+Users[\\/]|\/(?:home|Users)\/)[\w.-]+)/i
-const privateBlock =
+export const privateBlock =
   /-----BEGIN (?:[A-Z0-9 ]*PRIVATE KEY|OPENSSH|PGP|CERTIFICATE)|"type"\s*:\s*"service_account"/i
 const unsafeLine = /[\u0000-\u0008\u000b\u000c\u000e-\u001f\u007f\u202a-\u202e\u2066-\u2069]/u
 const testFile = /(?:^|\/)(?:tests?\/|[^/]*\.(?:test|spec)\.)/i
@@ -101,7 +102,7 @@ function relevant(goal: string, c: Context) {
   return c.paths.some((f) => words.some((w) => basename(f).toLowerCase().includes(w)))
 }
 
-function redactedRows(text: string) {
+export function redactedRows(text: string) {
   const rows = text
     .split(/\r\n|[\r\n\u2028\u2029]/)
     .slice(0, 5000)
@@ -144,6 +145,7 @@ export async function verifyLeads(base: string, leads: Lead[], signal?: AbortSig
     if (!text || privateBlock.test(text)) throw Error('CHANGED')
     const rows = redactedRows(text)
     for (const r of refs.filter((r) => r.path === path)) {
+      if (r.fileDigest && r.fileDigest !== lineDigest(text)) throw Error('CHANGED')
       const row = rows[r.line - 1]
       if (!row || row === '…' || lineDigest(row) !== r.digest) throw Error('CHANGED')
     }
@@ -246,6 +248,7 @@ export async function excerpts(
   const words = terms(goal)
   const paths = [...new Set([...c.hints, ...c.paths])].slice(0, 38)
   const detailed = !planning && !!review && isReview(goal)
+  const compact = !planning && !detailed && !governorQuestion(goal) && compactQuestion(goal)
   const redacted = detailed ? new Map<string, string[]>() : undefined
   const found: Candidate[] = []
   const content = new Map<string, string>()
@@ -254,10 +257,19 @@ export async function excerpts(
     if (signal?.aborted) throw Error('ABORTED')
     const input = await projectFile(base, path, 160000, signal)
     checkCancelled(signal)
-    const hit = excerpt(path, input, words, /\.md$/i.test(path) ? 1100 : 1800, i, goal, redacted)
+    const hit = excerpt(
+      path,
+      input,
+      words,
+      /\.md$/i.test(path) ? 1100 : compact ? 1250 : 1800,
+      i,
+      goal,
+      redacted
+    )
     checkCancelled(signal)
     if (!hit) continue
     if (goal.toLowerCase().includes(basename(path).toLowerCase())) hit.relevance += 1000
+    if (compact && goal.toLowerCase().includes(path.toLowerCase())) hit.relevance += 1000
     if (words.some((w) => basename(path).toLowerCase().includes(w))) hit.relevance += 110
     if (self && /(?:worker|planning|engine|project|review|router|app|local)\.[jt]s$/.test(path))
       hit.relevance += 20
@@ -267,6 +279,12 @@ export async function excerpts(
     found.push(hit)
   }
   found.sort((a, b) => b.relevance - a.relevance)
+  if (compact) {
+    const named = found.filter((hit) =>
+      goal.toLowerCase().includes(basename(hit.snippet.path).toLowerCase())
+    )
+    return (named.length ? named : found).slice(0, 2).map((hit) => hit.snippet)
+  }
   const candidates = found.filter((h) => content.has(h.snippet.path))
   const named = detailed
     ? candidates.filter((h) => goal.toLowerCase().includes(basename(h.snippet.path).toLowerCase()))
