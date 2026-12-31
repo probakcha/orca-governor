@@ -229,6 +229,26 @@ test('worker answers a local question while occupied, protects the choice, and n
     try {
       const overview = object(object(await app.request('overview', { fast: true })).data)
       const key = String(object(overview.workspace).id)
+      const branch = String(object(overview.workspace).branch)
+      const scope = { workspace: key, branch }
+      assert.equal(
+        object(await app.request('taskOpen', { ...scope, branch: 'wrong' })).code,
+        'FOCUS_CHANGED'
+      )
+      const opened = object(object(await app.request('taskOpen', scope)).data)
+      const state7 = {
+        v: 1,
+        mode: 'ask',
+        items: [{ id: 'id', group: 'id', kind: 'draft', mode: 'ask', input: example, at: 1 }],
+        last: { ask: 'id', plan: '', auto: '' }
+      }
+      const edit = { ...scope, session: String(opened.session), revision: 0, state: state7 }
+      assert.equal(
+        object(await app.request('taskSave', { ...edit, workspace: 'other' })).code,
+        'TASKS_CHANGED'
+      )
+      assert.equal(object(await app.request('taskSave', edit)).ok, true)
+      assert.deepEqual(object(object(await app.request('taskOpen', scope)).data).state, state7)
       const state = object(await app.request('workspaceActivity', { workspace: key }))
       assert.equal(object(state.data).concurrent, 3)
       assert.equal(
@@ -248,6 +268,14 @@ test('worker answers a local question while occupied, protects the choice, and n
       const data = object(ask.data)
       assert.equal(object(data.trace).local, true)
       assert.ok(object(data.next).token)
+      const restored = object(
+        await app.request('canContinue', {
+          workspace: key,
+          token: String(object(data.next).token),
+          details: true
+        })
+      )
+      assert.deepEqual(restored.data, data.next)
       assert.equal(object(object(data.preview).plan).measuredTokens, undefined)
       assert.doesNotMatch(JSON.stringify(data), /settingsLabel|backLabel|fileDigest|plannerRoute/)
       assert.equal(host.callsOf('agent.launch').length, 0)

@@ -21,8 +21,9 @@ import {
 import { start, tick, stop, recover, unchanged, conflict } from './engine.ts'
 import { groupKey, normalizeGroups, selection } from './accounts.ts'
 import { LaunchGate, checkPolicy, hostBusy } from './gate.ts'
+import { TaskShelves } from './tasks.ts'
 import type { Port } from './engine.ts'
-import { draft, prepare, localPlan } from './planning.ts'
+import { draft, prepare, localPlan, focusedAuto } from './planning.ts'
 import { editPlan, factRequest, labelRequest, quickAnswer } from './quick.ts'
 import { targetedCheck, applyCheck, renderReview } from './findings.ts'
 import type { Recheck } from './findings.ts'
@@ -78,10 +79,13 @@ let timer: ReturnType<typeof setTimeout> | undefined
 let alive = false
 const plannerJobs = new PlannerJobs()
 const retries = new RetryOffers()
+let panelTasks: TaskShelves | undefined
 
 export default function activate(orca: OrcaWorkerApi) {
   alive = true
   const journal = new Journal(orca.storage)
+  const shelves = new TaskShelves(orca.storage)
+  panelTasks = shelves
   const recaps = new Map<string, { digest: string; answer: string; route: string; id: string }>()
   const historyAllowed = () =>
     orca.grantedCapabilities.includes('history:read') && orca.host.has('agent.listSessions')
@@ -436,16 +440,27 @@ export default function activate(orca: OrcaWorkerApi) {
         data.fast === true ? cache.get(key)?.data || [] : await getProviders(s, data.refresh === true)
     }
   })
+  on('taskOpen', async (x) => {
+    const key = str(x.workspace)
+    if (!key) throw Error('FOCUS_CHANGED')
+    const s = await focused(key)
+    if (x.branch !== s.branch) throw Error('FOCUS_CHANGED')
+    return shelves.open(key, s.branch)
+  })
+  on('taskSave', async (x) => {
+    if (typeof x.workspace !== 'string' || typeof x.branch !== 'string') throw Error('FOCUS_CHANGED')
+    // The lease is only minted by taskOpen for the focused worktree.
+    // Store an in-flight edit under that lease even after focus has moved.
+    return shelves.save(x.workspace, x.branch, x)
+  })
   on('canContinue', async (x, _signal, panel) => {
     const key = str(x.workspace)
     if (!key) throw Error('FOCUS_CHANGED')
     const s = await focused(key)
     const b = await load(s, true)
-    return (
-      !b.damage &&
-      (!b.run || !active(b.run.phase)) &&
-      steps.canContinue({ key, panel, branch: s.branch }, b, x.token)
-    )
+    if (b.damage || (b.run && active(b.run.phase))) return false
+    const owner = { key, panel, branch: s.branch }
+    return x.details === true ? steps.restore(owner, b, x.token) : steps.canContinue(owner, b, x.token)
   })
   on('workspaceActivity', async (x) => {
     const key = str(x.workspace)
@@ -617,7 +632,8 @@ export default function activate(orca: OrcaWorkerApi) {
   )
   async function buildDraft(x: RecordValue, signal: AbortSignal, panel: string) {
     const s = await focused(str(x.workspace))
-    if (!str(x.workspace)) throw new Error('FOCUS_CHANGED')
+    if (!str(x.workspace) || (x.branch !== undefined && x.branch !== s.branch))
+      throw new Error('FOCUS_CHANGED')
     const mode = str(x.mode) as Mode
     if (!['ask', 'enhance', 'plan', 'auto'].includes(mode)) throw new Error('INVALID_MODE')
     const lang = x.lang === 'ko' ? 'ko' : 'en'
@@ -644,6 +660,7 @@ export default function activate(orca: OrcaWorkerApi) {
         if (
           mode !== 'plan' ||
           !prev?.plan.followUp ||
+          (prev.branch !== undefined && prev.branch !== s.branch) ||
           prev.key !== x.reviseFrom ||
           !(updated === prev.plan.goal || updated.startsWith(prev.plan.goal + '\n'))
         )
@@ -735,6 +752,8 @@ export default function activate(orca: OrcaWorkerApi) {
       }
       const providers = catalog ?? (policy.planner === 'local' ? [] : await getProviders(s))
       const localEdit = checkingLabel ? transition?.edit : undefined
+      const direct =
+        transition?.direct || (!transition && mode === 'auto' && focusedAuto(goal, context, policy))
       const health = plannerHealth(key)
       const learned = await journal.learn(key, context.root, health)
       const aggregate = analyze
@@ -743,7 +762,7 @@ export default function activate(orca: OrcaWorkerApi) {
       if (analyze && !aggregate.length) throw Error('NO_INSIGHTS')
       const analysisPrompt = analyze ? reportPrompt(aggregate, lang) : ''
       const files =
-        transition?.direct || localEdit
+        direct || localEdit
           ? new Map<string, string>()
           : await plannerFiles(s, providers, policy.planner, policy.blocked)
       const eligible = providers.filter((p) => files.has(p.id))
@@ -820,6 +839,8 @@ export default function activate(orca: OrcaWorkerApi) {
       const cacheKey = (recipient: typeof planner) =>
         JSON.stringify([
           lang,
+          s.branch,
+          str(x.task, 100),
           goal,
           policy,
           transition?.follow,
@@ -1012,7 +1033,7 @@ export default function activate(orca: OrcaWorkerApi) {
       try {
         preview = localEdit
           ? prepare(params, editPlan(localPlan(goal, context, lang), localEdit, lang))
-          : transition?.direct
+          : direct
             ? prepare(params, localPlan(goal, context, lang))
             : matching
               ? prepare(params, memo.plan)
@@ -1117,7 +1138,7 @@ export default function activate(orca: OrcaWorkerApi) {
       }
       let p = preview
       if (signal.aborted) throw new Error('ABORTED')
-      if (matching && p.plan.traceId) {
+      if (matching && !direct && !localEdit && p.plan.traceId) {
         await journal.reuse(key, p.plan.traceId)
         p = { ...p, plan: { ...p.plan, reused: true } }
       }
@@ -1238,6 +1259,7 @@ export default function activate(orca: OrcaWorkerApi) {
       const b = await load(s)
       if (b.run && active(b.run.phase)) throw new Error('ALREADY_ACTIVE')
       if (x.history === true) {
+        await shelves.erase(fingerprint(s))
         scans.get(fingerprint(s))?.abort()
         steps.clear(fingerprint(s))
         availability.delete(fingerprint(s))
@@ -1249,6 +1271,7 @@ export default function activate(orca: OrcaWorkerApi) {
         orca.panels.post('governor.update', { workspace: fingerprint(s) })
         return initialBook()
       }
+      if (x.key !== undefined && b.preview?.key !== x.key) throw Error('STALE_PLAN')
       b.preview = null
       await report(s, b)
       return b
@@ -1272,6 +1295,8 @@ export default function activate(orca: OrcaWorkerApi) {
 }
 export function deactivate() {
   alive = false
+  panelTasks?.close()
+  panelTasks = undefined
   plannerJobs.close()
   for (const scan of scans.values()) scan.abort()
   scans.clear()

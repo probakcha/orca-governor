@@ -7,12 +7,15 @@ import { initialBook, preferences } from '../src/types.ts'
 import { providersFrom } from '../src/router.ts'
 import { fileURLToPath } from 'node:url'
 import { normalizeGroups, selection } from '../src/accounts.ts'
+import { TaskShelves } from '../src/tasks.ts'
 const folder = fileURLToPath(new URL('../panel/', import.meta.url))
 const html = readFileSync(folder + 'index.html', 'utf8')
 const src =
   readFileSync(folder + 'insights.js', 'utf8') +
   '\n;\n' +
   readFileSync(folder + 'next.js', 'utf8') +
+  '\n;\n' +
+  readFileSync(folder + 'tasks.js', 'utf8') +
   '\n;\n' +
   readFileSync(folder + 'app.js', 'utf8')
 const context = {
@@ -58,6 +61,13 @@ let groups = normalizeGroups(null),
   planning = () => {},
   last = {}
 const store = new Map()
+const disk = {
+  get: async (key) => structuredClone(store.get(key) ?? null),
+  set: async (key, value) => store.set(key, structuredClone(value)),
+  delete: async (key) => store.delete(key),
+  keys: async () => [...store.keys()]
+}
+let shelves = new TaskShelves(disk)
 const traceId = 'eae50adc-7754-47d9-8182-a24f4ba94a17'
 const sample = {
   id: traceId,
@@ -101,6 +111,24 @@ const records = [
 const outbound = []
 const request = async (name, data, options) => {
   JSON.parse(JSON.stringify(data))
+  if (name === 'taskOpen' || name === 'taskSave') {
+    try {
+      if (name === 'taskOpen') {
+        assert.equal(data.workspace, focus.id)
+        assert.equal(data.branch, focus.branch)
+      }
+      return {
+        ok: true,
+        data: structuredClone(
+          await (name === 'taskOpen'
+            ? shelves.open(data.workspace, data.branch)
+            : shelves.save(data.workspace, data.branch, data))
+        )
+      }
+    } catch (e) {
+      return { ok: false, code: e.message }
+    }
+  }
   outbound.push(name)
   switch (name) {
     case 'canContinue':
@@ -111,7 +139,8 @@ const request = async (name, data, options) => {
           focus === source &&
           data.workspace === focus.id &&
           data.token === last.offer?.token &&
-          !last.expired
+          !last.expired &&
+          (data.details ? last.offer : true)
       }
     case 'workspaceActivity':
       assert.equal(data.workspace, focus.id)
@@ -126,7 +155,10 @@ const request = async (name, data, options) => {
       if (data.scope === 'workspace') {
         if (last.holdSessions) await last.holdSessions
         if (last.simulateHistoryFailure)
-          return { ok: true, data: { scope: 'workspace', enabled: true, historyError: true, offset: 0 } }
+          return {
+            ok: true,
+            data: { scope: 'workspace', enabled: true, historyError: true, offset: 0 }
+          }
         const parts = last.sessionDetails
           ? [
               { model: 'example-3', effort: 'low', tokens: 5124 },
@@ -325,9 +357,29 @@ const request = async (name, data, options) => {
       assert.equal(data.key, book.preview.key)
       assert.equal(book.preview.blocks.length, 0)
       assert.ok(!book.preview.plan.question)
+      if (last.simulateRun) {
+        const route = book.preview.tasks[0].route
+        book.run = {
+          id: 'run-demo',
+          index: 0,
+          phase: 'running',
+          preview: book.preview,
+          route,
+          launches: 1,
+          changed: 10,
+          status: 'Checking export',
+          events: [],
+          results: [],
+          session: 'orca_session_id:private'
+        }
+      }
       book.preview = null
       return { ok: true, data: book }
     case 'clear':
+      if (data.history) {
+        await shelves.erase(data.workspace)
+        book.run = null
+      }
       book.preview = null
       return { ok: true, data: book }
     default:
@@ -355,7 +407,7 @@ const mock = {
     }
   }
 }
-const dom = new JSDOM(html, { runScripts: 'outside-only' })
+let dom = new JSDOM(html, { runScripts: 'outside-only' })
 dom.window.orca = mock
 dom.window.eval(src)
 const $ = (s) => dom.window.document.querySelector(s)
@@ -371,6 +423,7 @@ const click = async (s) => {
   $(s).click()
   await wait()
   assert.ok($('#error').hidden, $('#error').textContent)
+  assert.ok($('#taskWarning').hidden, $('#taskWarning').textContent)
 }
 const type = (s, v) => {
   $(s).value = v
@@ -399,6 +452,9 @@ await click('#undo')
 assert.equal($('#goal').value, '메모 추가')
 await click('[data-mode="ask"]')
 assert.match($('#hint').textContent, /Orca 자동 선택.*백그라운드.*읽기 전용/)
+assert.equal($('#goal').value, '')
+assert.ok($('[data-mode="auto"].has-draft'))
+type('#goal', '프로젝트 검토 요청')
 last.waits = 7
 const requestsBefore = outbound.length
 await click('#submit')
@@ -705,8 +761,8 @@ await click('#submit')
 assert.equal(last.draft.groupRevision, 'new')
 assert.match($('#transient').textContent, /#5678/)
 assert.equal(outbound.filter((n) => n === 'start').length, 2)
-type('#goal', 'Add a deterministic sort order.')
 await click('[data-mode="plan"]')
+type('#goal', 'Add a deterministic sort order.')
 await click('#submit')
 assert.match($('#work').textContent, /5678/)
 assert.ok($('#work').textContent.includes('Complexity estimate'))
@@ -764,13 +820,17 @@ assert.equal($('#nextCount').textContent, '1 selected')
 assert.ok($(choices[1]).classList.contains('primary'))
 await agentEvent(2)
 assert.match($('#nextNote').textContent, /still create a plan/)
-assert.ok(!$(choices[0]).disabled && $(choices[1]).disabled)
+assert.ok(!$(choices[0]).disabled && !$(choices[1]).disabled)
 assert.ok($(choices[0]).classList.contains('primary'))
 await click(choices[1])
+assert.equal($('#goal').value, suggestion.instruction)
+assert.ok($('#submit').disabled)
+assert.ok(!$('#autoHold').hidden)
+await click('[data-mode="ask"]')
 assert.equal(countRequests('draft'), prior)
 assert.equal(countRequests('start'), starts)
 await agentEvent(1)
-assert.ok($(choices[1]).disabled)
+assert.ok(!$(choices[1]).disabled)
 await click('[data-lead="0"]')
 assert.ok(choices.every((s) => $(s).disabled))
 await click('[data-lead="0"]')
@@ -799,7 +859,7 @@ assert.ok($('.next-step details').open)
 assert.equal($('#nextPrompt').value, 'Keep existing behavior')
 assert.equal($('[data-lead="1"]').checked, false)
 assert.ok(!$('.next-step img'))
-assert.equal($(choices[1]).disabled, true)
+assert.equal($(choices[1]).disabled, false)
 assert.equal(countRequests('start'), starts)
 assert.doesNotMatch(
   JSON.stringify([...store]),
@@ -808,6 +868,15 @@ assert.doesNotMatch(
 assert.ok($(choices[0]).classList.contains('primary'))
 assert.equal(countRequests('draft'), prior)
 await click(choices[0])
+assert.equal(countRequests('draft'), prior)
+assert.equal(countRequests('start'), starts)
+assert.equal($('#goal').value, 'Keep existing behavior')
+assert.match($('#connection').textContent, /From Ask/)
+assert.match($('#connection').textContent, /A scope/)
+assert.doesNotMatch($('#connection').textContent, /Needs confirmation/)
+assert.equal($('#work').textContent, '')
+assert.ok(!$('#connection img'))
+await click('#submit')
 assert.equal(last.draft.next.token, 'panel-test')
 assert.equal(last.draft.next.instruction, 'Keep existing behavior')
 assert.equal(JSON.stringify(last.draft.next.selected), '[0]')
@@ -824,7 +893,7 @@ assert.equal($('[data-action="execute"]').disabled, false)
 assert.equal($('[data-activity-note]').hidden, true)
 assert.equal(countRequests('start'), starts)
 assert.equal(countRequests('draft'), prior + 1)
-assert.equal($('#composer').hidden, true)
+assert.equal($('#composer').hidden, false)
 await click('[data-action="export"]')
 assert.match(last.report, /Selected scope/)
 assert.doesNotMatch(last.report, /Needs confirmation/)
@@ -836,7 +905,9 @@ assert.ok(!$('[data-action="back-answer"]'))
 await switchTo(source)
 assert.equal(countRequests('draft'), prior + 1)
 assert.equal(countRequests('start'), starts)
-await click('[data-action="back-answer"]')
+assert.ok(!$('[data-action="back-answer"]'))
+await click('[data-mode="ask"]')
+assert.equal($('#work').textContent, '')
 assert.equal($('#goal').value, 'Review the pagination helper')
 assert.equal($('#composer').hidden, false)
 assert.equal($('#nextPrompt').value, 'Keep existing behavior')
@@ -847,6 +918,7 @@ assert.equal(countRequests('draft'), prior + 1)
 await click('[data-action="execute"]')
 assert.equal(countRequests('draft'), prior + 1)
 assert.equal(countRequests('start'), starts + 1)
+await click('[data-mode="ask"]')
 assert.equal($('#goal').value, 'Review the pagination helper')
 last.offer = { ...suggestion, leads: suggestion.leads.slice(0, 1) }
 await click('[data-mode="ask"]')
@@ -856,6 +928,10 @@ assert.ok($(choices[1]).classList.contains('primary'))
 $(choices[1]).click()
 $(choices[1])?.click()
 await wait()
+assert.equal(countRequests('start'), starts + 1)
+assert.equal($('#goal').value, suggestion.instruction)
+assert.ok(!$('#submit').disabled)
+await click('#submit')
 assert.equal(last.draft.mode, 'auto')
 assert.equal(countRequests('start'), starts + 2)
 assert.equal(last.started.reviewed, false)
@@ -865,6 +941,8 @@ await click('[data-mode="ask"]')
 type('#goal', 'Review only')
 await click('#submit')
 await click(choices[1])
+assert.equal(countRequests('start'), starts + 2)
+await click('#submit')
 assert.match($('#work').textContent, /Allow edits and run/)
 assert.equal(countRequests('start'), starts + 2)
 await click('[data-action="execute"]')
@@ -941,7 +1019,13 @@ assert.match(last.report, /abc123/)
 assert.match(last.report, /Local check failed/)
 // A free local plan must not mask a real implementation call.
 preview.plan.localCheck = true
-preview.plan.followUp = { flow: traceId, from: 'ask', localOrigin: true, readOnly: false, leads: [] }
+preview.plan.followUp = {
+  flow: traceId,
+  from: 'ask',
+  localOrigin: true,
+  readOnly: false,
+  leads: []
+}
 await click('#reload')
 assert.equal(dom.window.document.querySelectorAll('#work [data-usage="' + traceId + '"]').length, 1)
 assert.match($('#work').textContent, /Usage by stage/)
@@ -972,7 +1056,236 @@ await click('[data-action="repair-book"]')
 assert.equal(countRequests('repairBook'), 1)
 assert.ok(!$('#composer').hidden)
 assert.ok(!$('.damage'))
+// Opening Settings in Orca can destroy the sidebar, including all DOM state.
+// Recreate the panel on the same worker and then on a brand new worker.
+const remount = async (restart = false) => {
+  dom.window.close()
+  if (restart) {
+    shelves.close()
+    shelves = new TaskShelves(disk)
+  }
+  dom = new JSDOM(html, { runScripts: 'outside-only' })
+  dom.window.orca = mock
+  dom.window.eval(src)
+  await wait()
+  assert.ok($('#error').hidden, $('#error').textContent)
+  assert.ok($('#taskWarning').hidden, $('#taskWarning').textContent)
+}
+const noSpend = () => [countRequests('draft'), countRequests('start')]
+const localStart = noSpend()
+await click('[data-mode="plan"]')
+await click('#newTask')
+type('#goal', 'Separate plan')
+await click('[data-mode="ask"]')
+await click('#newTask')
+type('#goal', 'Unrelated question')
+await click('[data-mode="auto"]')
+await click('#newTask')
+type('#goal', 'Separate auto')
+assert.equal(dom.window.document.querySelectorAll('.has-draft').length, 2)
+await remount()
+assert.equal($('#goal').value, 'Separate auto')
+await click('[data-mode="plan"]')
+assert.equal($('#goal').value, 'Separate plan')
+await click('[data-mode="ask"]')
+assert.equal($('#goal').value, 'Unrelated question')
+assert.deepEqual(noSpend(), localStart)
+assert.equal([...store.keys()].filter((k) => k.startsWith('tasks.')).length, 0)
+delete last.expired
+last.offer = { ...suggestion, token: 'secret-receipt' }
+await click('#submit')
+const answerRequests = noSpend()
+await click('[data-action="task-fold"]')
+assert.ok($('#transient').hidden && !$('#folded').hidden)
+await click('#folded button')
+assert.ok(!$('#transient').hidden && $('#folded').hidden)
+await click(choices[0])
+assert.equal($('#goal').value, suggestion.instruction)
+assert.match($('#connection').textContent, /Undo/)
+type('#goal', 'Edit the suggested instruction')
+await remount()
+assert.equal($('#goal').value, 'Edit the suggested instruction')
+assert.ok($('#submit').disabled === false)
+await click('[data-action="task-undo"]')
+assert.equal($('#goal').value, 'Separate plan')
+await click('[data-mode="ask"]')
+await click(choices[0])
+assert.equal($('#goal').value, 'Edit the suggested instruction')
+assert.deepEqual(noSpend(), answerRequests)
+await click('#submit')
+assert.equal(last.draft.next.instruction, 'Edit the suggested instruction')
+assert.equal(countRequests('start'), localStart[1])
+assert.match($('#work').textContent, /Run this plan/)
+type('#revision', 'Keep all buttons')
+await click('[data-mode="ask"]')
+assert.equal($('#work').textContent, '')
+assert.ok(!$('#transient').hidden)
+await click('#newTask')
+type('#goal', 'What is unrelated?')
+delete last.offer
+await click('#submit')
+assert.equal($('#work').textContent, '')
+assert.ok(!$('#transient').hidden)
+await click('[data-mode="plan"]')
+assert.ok($('#transient').hidden)
+assert.equal($('#revision').value, 'Keep all buttons')
+assert.match($('#work').textContent, /Run this plan/)
+await click('#taskHistory')
+assert.ok($('#composer').hidden && !$('#taskList').hidden)
+assert.ok(!$('#taskList img'))
+const journal = () => [...dom.window.document.querySelectorAll('.journal-group')]
+const grouped = (title) => journal().find((el) => el.querySelector('h3').textContent.includes(title))
+assert.equal(grouped('Unrelated question').querySelectorAll('[data-entry]').length, 2)
+assert.equal(grouped('What is unrelated?').querySelectorAll('[data-entry]').length, 1)
+assert.ok(grouped('Separate plan') && grouped('Separate auto'))
+const activePlan = grouped('Unrelated question').querySelectorAll('[data-entry]')[1].dataset.entry
+const original = grouped('Unrelated question').querySelector('[data-entry]').dataset.entry
+const beforeHistory = noSpend()
+await click('[data-entry="' + original + '"]')
+assert.equal($('#goal').value, 'Unrelated question')
+assert.equal($('#work').textContent, '')
+assert.ok(!$('#transient img'))
+await click('#taskHistory')
+await click('#keepTasks')
+assert.ok($('#keepTasks').checked)
+const storedTasks = () => [...store].filter(([k]) => k.startsWith('tasks.'))
+assert.equal(storedTasks().length, 1)
+assert.match(JSON.stringify(storedTasks()), /Separate auto/)
+assert.doesNotMatch(
+  JSON.stringify(storedTasks()),
+  /secret-receipt|orca_session_id|panel-test|private-session/
+)
+await remount(true)
+assert.equal($('#goal').value, 'Unrelated question')
+assert.match($('#transient').textContent, /Previous answer/)
+assert.ok(!$('.next-step'))
+assert.ok(!$('#transient img'))
+await click('#taskHistory')
+await click('[data-entry="' + activePlan + '"]')
+assert.equal($('#revision').value, 'Keep all buttons')
+assert.ok($('[data-action="execute"]'))
+await click('#taskHistory')
+await click('#keepTasks')
+assert.equal(storedTasks().length, 0)
+assert.deepEqual(noSpend(), beforeHistory)
+await click('#taskHistory')
+await click('[data-mode="auto"]')
+assert.equal($('#goal').value, 'Separate auto')
+type('#goal', 'Unrelated new plan, review first')
+await click('[data-mode="plan"]')
+type('#goal', 'Revised independently')
+assert.equal($('#work').textContent, '')
+assert.ok($('#submit').disabled)
+await click('[data-action="task-detach"]')
+assert.equal($('#goal').value, 'Revised independently')
+assert.ok(!$('#submit').disabled)
+await click('#submit')
+assert.equal(last.draft.next, undefined)
+assert.equal(last.draft.reviseFrom, undefined)
+const afterReplan = noSpend()
+await click('#taskHistory')
+await click('[data-entry="' + activePlan + '"]')
+assert.match($('#work').textContent, /Archived plan/)
+assert.ok(!$('[data-action="execute"]'))
+await click('#taskHistory')
+const groupId = grouped('Unrelated question').querySelector('[data-erase]').dataset.erase
+await click('[data-erase="' + groupId + '"]')
+await click('[data-action="task-keep"]')
+assert.ok(grouped('Unrelated question'))
+await click('[data-erase="' + groupId + '"]')
+await click('[data-action="task-confirm"]')
+assert.ok(!grouped('Unrelated question'))
+assert.ok(grouped('Separate plan'))
+await remount()
+await click('#taskHistory')
+assert.ok(!grouped('Unrelated question'))
+assert.deepEqual(noSpend(), afterReplan)
+await remount(true)
+assert.ok(!$('#taskList').textContent)
+await click('#taskHistory')
+assert.ok(!grouped('Separate plan'))
+assert.deepEqual(noSpend(), afterReplan)
+// A plan approved while Auto has an unrelated draft must produce a
+// grouped run and offer the independent draft back without resubmission.
+await click('#taskHistory')
+await click('[data-mode="auto"]')
+type('#goal', 'Unrelated work in Auto')
+await click('[data-mode="ask"]')
+last.offer = { ...suggestion, token: 'receipt-live' }
+type('#goal', 'Export linked example')
+await click('#submit')
+await click(choices[0])
+await click('#submit')
+const readyToExecute = noSpend()
+await click('#submit')
+assert.deepEqual(noSpend(), readyToExecute)
+last.simulateRun = true
+await click('[data-action="execute"]')
+assert.ok($('#composer').hidden)
+assert.match($('#work').textContent, /Checking export/)
+assert.ok($('#taskHistory').disabled)
+assert.deepEqual(noSpend(), [readyToExecute[0], readyToExecute[1] + 1])
+book.run.phase = 'passed'
+book.run.changed++
+book.run.status = 'Export checks passed'
+book.run.results = [
+  {
+    number: 1,
+    outcome: 'done',
+    route: book.run.route,
+    summary: 'Export summary <img>',
+    claims: ['ok'],
+    evidence: [{ name: 'node --test', ok: true, info: 'ok' }]
+  }
+]
+await click('#reload')
+assert.ok(!$('#composer').hidden)
+assert.ok($('[data-action="task-undo"]'))
+assert.match($('#work').textContent, /Export summary <img>/)
+await click('[data-action="task-undo"]')
+assert.equal($('#goal').value, 'Unrelated work in Auto')
+assert.equal($('#work').textContent, '')
+await click('#taskHistory')
+assert.equal(grouped('Export linked example').querySelectorAll('[data-entry]').length, 3)
+await click('#keepTasks')
+assert.match(JSON.stringify(storedTasks()), /Export summary/)
+assert.doesNotMatch(JSON.stringify(storedTasks()), /orca_session_id|receipt-live/)
+await click('#taskHistory')
+await click('[data-mode="plan"]')
+assert.match($('#work').textContent, /Archived plan/)
+assert.ok(!$('[data-action="execute"]'))
+await click('[data-mode="ask"]')
+assert.equal($('#goal').value, 'Export linked example')
+assert.equal($('#work').textContent, '')
+await click('#options')
+await click('[data-action="clear"]')
+await click('[data-action="clear"]')
+assert.equal(storedTasks().length, 0)
+assert.equal($('#goal').value, '')
+await click('#taskHistory')
+assert.equal(journal().length, 0)
+await click('#taskHistory')
+assert.deepEqual(noSpend(), [readyToExecute[0], readyToExecute[1] + 1])
+// Bound history as whole groups even when inputs are multi-byte.
+type('#goal', 'Always keep this Auto draft')
+await click('[data-mode="plan"]')
+for (let i = 0; i < 45; i++) {
+  $('#newTask').click()
+  type('#goal', '계획 ' + i + ' ' + '가'.repeat(2250))
+}
+await wait()
+await remount()
+assert.match($('#goal').value, /^계획 44 /)
+await click('[data-mode="auto"]')
+assert.equal($('#goal').value, 'Always keep this Auto draft')
+await click('#taskHistory')
+assert.ok(journal().length <= 36)
+assert.ok(!grouped('계획 0 '))
+assert.ok(grouped('계획 44 '))
+assert.match($('#taskList').textContent, /shortened/)
+assert.deepEqual(noSpend(), [readyToExecute[0], readyToExecute[1] + 1])
+shelves.close()
 dom.window.close()
 console.log(
-  'OK · Ask to Plan and Auto, scoped prompts, approval, back navigation, workspace switching, stale replies, recovery, independent Ultra and Persistent controls, adjustment history, review scope, excerpts, project choice, privacy, XSS, planning, accounts, handoff, history, model insights, workspace scope, AI analysis and locales'
+  'OK · Ask to Plan and Auto, scoped prompts, approval, draft transfer/undo, independent mode inputs and outputs, memory remount, opt-in disk restore, expiry, grouping, deletion, workspace switching, stale replies, recovery, independent Ultra and Persistent controls, adjustment history, review scope, excerpts, project choice, privacy, XSS, planning, accounts, handoff, history, model insights, workspace scope, AI analysis and locales'
 )

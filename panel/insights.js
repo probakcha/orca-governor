@@ -316,6 +316,12 @@ window.createGovernorInsights = function ({ t, esc, request, errorText, analyze,
   function stats(x) {
     return (
       tokenLine(x) +
+      (x.cacheCalls
+        ? line(
+            t('캐시 읽기 · 별도 표시', 'Cache read · separate'),
+            num(x.cacheRead) + ' · ' + fraction(x.cacheCalls, x.calls)
+          )
+        : '') +
       attribution(x) +
       retries(x) +
       reviewStats(x) +
@@ -467,6 +473,30 @@ window.createGovernorInsights = function ({ t, esc, request, errorText, analyze,
       if (u[key] != null) usage += line(name, num(u[key]))
     }
     if (u.usd) usage += line(t('공급자 추정 비용', 'Provider estimate'), usd(u.usd))
+    if (a.inputIncrease) {
+      const { samples, baseline } = a.inputIncrease
+      usage += hint(
+        t(
+          '비슷한 이전 호출 ' +
+            samples +
+            '건의 입력 중앙값 ' +
+            num(baseline) +
+            '보다 2배 이상 큽니다. 파일과 대화 범위를 확인하세요.',
+          'Input is at least twice the median of ' +
+            num(baseline) +
+            ' across ' +
+            samples +
+            ' comparable earlier calls. Review file and conversation scope.'
+        )
+      )
+    }
+    if (a.agent === 'antigravity' && u.read && u.total && u.total === u.input + u.output)
+      usage += hint(
+        t(
+          '제공자 합계가 입력과 출력의 합과 같습니다. 캐시 읽기는 더하지 않았습니다.',
+          'The reported total matches input plus output. Cache reads were not added.'
+        )
+      )
     if (u.source === 'local') {
       usage += hint(
         t(
@@ -617,6 +647,15 @@ window.createGovernorInsights = function ({ t, esc, request, errorText, analyze,
             '</div>' +
             (g.calls > 1
               ? hint(covered(g.known, g.calls) + ' · ' + t('누적 ', 'Total ') + time(g.duration))
+              : '') +
+            (g.linkedPerPass
+              ? line(
+                  t(
+                    '통과 단계당 토큰 · 연결된 호출 포함',
+                    'Tokens per passing step · linked calls included'
+                  ),
+                  num(g.linkedPerPass)
+                )
               : '') +
             (g.calls > 1 && g.priced
               ? line(

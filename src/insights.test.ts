@@ -138,6 +138,30 @@ test('Claude cache buckets are additive, price is optional and mixed models are 
     { source: 'provider', input: 2, output: 7, total: 9, model: 'sonnet' }
   )
 })
+test('Antigravity preserves a verified total even when separate cache reads exceed it', () => {
+  for (const read of [0, 4652, 4653, 11981]) {
+    const usage = {
+      input_tokens: 2223,
+      output_tokens: 2429,
+      thinking_tokens: 2108,
+      cache_read_tokens: read,
+      total_tokens: 4652
+    }
+    const parse = (v: unknown) =>
+      providerUsage('antigravity', result({ event: 'result', result: { usage: v } }))
+    assert.deepEqual(parse(usage), {
+      source: 'provider',
+      input: 2223,
+      output: 2429,
+      reasoning: 2108,
+      read,
+      total: 4652
+    })
+    assert.equal(parse({ ...usage, total_tokens: undefined })?.total, undefined)
+    assert.equal(parse({ ...usage, total_tokens: 20 })?.total, undefined)
+    assert.equal(parse({ ...usage, cache_read_tokens: 11981, total_tokens: 4651 })?.total, undefined)
+  }
+})
 test('Antigravity uses the supplied total without guessing thinking-token arithmetic', () => {
   const reply = (total_tokens?: number) =>
     result({
@@ -265,6 +289,51 @@ test('Only anonymous task classes, masked accounts and optional safe aliases are
   assert.doesNotMatch(JSON.stringify(fields), /person|foo|ababab/)
 })
 
+test('cache counters never inflate totals and input comparisons require earlier comparable data', () => {
+  const samples = Array.from({ length: 5 }, (_, i) =>
+    row({ at: now - 10 + i, usage: { source: 'provider', input: 1500, read: 3100, total: 1800 } })
+  )
+  const latest = row({ usage: { source: 'provider', input: 3800, read: 4900, total: 3900 } })
+  const summary = totals([...samples, latest])
+  assert.equal(summary.tokens, 12900)
+  assert.equal(summary.cacheRead, 20400)
+  assert.equal(summary.cacheCalls, 6)
+  const compare = (all: Activity[]) =>
+    object(dashboard(all, 0).goals.find((g) => g.id === latest.id)?.items[0]).inputIncrease
+  assert.deepEqual(compare([latest, ...samples]), { baseline: 1500, samples: 5 })
+  for (const mismatch of [
+    { agent: 'claude' },
+    { model: 'other' },
+    { depth: 5 },
+    { area: 'other' },
+    { effort: 'high' },
+    { at: now },
+    { usage: undefined },
+    { stage: 'plan' as const }
+  ]) {
+    assert.equal(compare([...samples.slice(1), { ...samples[0], ...mismatch }, latest]), undefined)
+  }
+})
+test('linked cost counts the question, planning and retries once and hides partial or ambiguous groups', () => {
+  const ask = row(),
+    goal = ask.goal,
+    run = randomUUID()
+  const plan = row({ stage: 'plan', goal })
+  const execution = impl({ goal, run, step: 1, attempt: 1, outcome: 'check_failed' })
+  const pass = impl({ goal, run, step: 1, attempt: 2 })
+  const group = [ask, plan, execution, pass]
+  assert.equal(dashboard(group, 0).goals[0].linkedPerPass, 600)
+  assert.equal(dashboard(group, 0, undefined, 'execute').goals[0].linkedPerPass, null)
+  for (const partial of [
+    [ask, pass],
+    group.slice(1),
+    [ask, plan, execution, { ...pass, usage: undefined }],
+    group.slice(0, 3),
+    [...group, impl({ goal, run: randomUUID(), step: 2, attempt: 1 })]
+  ]) {
+    assert.equal(dashboard(partial, 0).goals[0].linkedPerPass, null)
+  }
+})
 test('Measured efficiency includes failed attempts and retries, and stays blank when incomplete', () => {
   const attempts = [impl({ outcome: 'check_failed' }), impl({ attempt: 2 }), impl()]
   const all = totals(attempts)
@@ -460,8 +529,11 @@ test('History influences a tie within the allowed catalog and never overrides a 
   assert.equal(chosen?.model, 'good')
   assert.match(chosen!.reason, /9 similar calls/)
   assert.equal(
-    routeFor({ ...request, experience: history, policy: preferences({ agent: 'codex', model: 'bad' }) })
-      ?.model,
+    routeFor({
+      ...request,
+      experience: history,
+      policy: preferences({ agent: 'codex', model: 'bad' })
+    })?.model,
     'bad'
   )
   assert.equal(

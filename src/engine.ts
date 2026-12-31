@@ -254,7 +254,14 @@ async function sendOnce(port: Port, s: Source, book: Book, r: Run) {
 }
 export async function start(port: Port, s: Source, b: Book, key: string, reviewed: boolean) {
   const p = b.preview
-  if (!p || !key || p.key !== key || p.workspace !== s.id || Date.now() - p.created > 60 * 60_000)
+  if (
+    !p ||
+    !key ||
+    p.key !== key ||
+    p.workspace !== s.id ||
+    (p.branch !== undefined && p.branch !== s.branch) ||
+    Date.now() - p.created > 60 * 60_000
+  )
     throw new Error('STALE_PLAN')
   if (p.policy.strategy !== effectiveStrategy(p.policy)) throw Error('STALE_PLAN')
   if (p.mode === 'ask' || p.mode === 'enhance' || p.plan.question || p.blocks.length)

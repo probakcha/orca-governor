@@ -434,6 +434,10 @@ textarea:focus-visible {
 .end {
   justify-content: flex-end;
 }
+.workspace-row {
+  padding-bottom: 9px;
+  border-bottom: 1px solid var(--line);
+}
 #workspace {
   display: flex;
   align-items: center;
@@ -441,8 +445,7 @@ textarea:focus-visible {
   font-size: 12px;
   line-height: 1.5;
   color: var(--sub);
-  padding: 0 0 13px;
-  border-bottom: 1px solid var(--line);
+  min-width: 0;
 }
 .clip {
   white-space: nowrap;
@@ -1234,9 +1237,141 @@ a {
     grid-template-columns: minmax(0, 1fr);
   }
 }
-.next-return {
-  margin-bottom: 6px;
-}
 .damage h2 {
   color: var(--bad);
+}
+
+#taskHistory,
+#newTask {
+  flex: none;
+  font-size: 12px;
+}
+.task-tabs {
+  margin-top: 14px;
+}
+#heading {
+  margin: 14px 0 10px;
+}
+#modes .has-draft {
+  position: relative;
+}
+#modes .has-draft::after {
+  content: '';
+  position: absolute;
+  right: 3px;
+  top: 3px;
+  width: 5px;
+  height: 5px;
+  border-radius: 50%;
+  background: var(--teal);
+}
+#connection {
+  margin-bottom: 10px;
+  padding: 5px 8px;
+  background: color-mix(in srgb, var(--teal) 7%, transparent);
+  border-left: 2px solid var(--teal);
+  border-radius: 2px 8px 8px 2px;
+  color: var(--sub);
+  font-size: 11px;
+}
+#connection details,
+#connection summary {
+  margin: 0;
+  min-width: 0;
+}
+#connection summary {
+  color: var(--teal);
+  font-weight: 600;
+  padding: 4px 0;
+}
+#connection .pre {
+  margin: 6px 0;
+  overflow-wrap: anywhere;
+}
+#draftStatus {
+  font-size: 11px;
+}
+#folded button {
+  margin: 14px 0 2px;
+  width: 100%;
+  background: var(--muted);
+}
+#taskList h1 {
+  margin: 12px 0 8px;
+}
+.journal-prefs {
+  margin: 10px 0 14px;
+}
+.journal-prefs label {
+  font-size: 12px;
+  margin-top: 9px;
+}
+.journal-group {
+  margin: 10px 0;
+  background: var(--card);
+  border-radius: var(--radius);
+  border: 1px solid var(--line);
+  padding: 7px 10px 9px;
+}
+.journal-group h3 {
+  font-weight: 640;
+  font-size: 13px;
+  margin: 3px 0 8px;
+  overflow-wrap: anywhere;
+}
+.journal-group time,
+.journal-empty {
+  font-size: 11px;
+  color: var(--sub);
+}
+.journal-group .delete-task:hover {
+  color: var(--bad);
+}
+.journal-step {
+  display: grid;
+  width: 100%;
+  grid-template-columns: max-content minmax(0, 1fr) 9px;
+  text-align: left;
+  border: 0;
+  font-weight: 450;
+  gap: 7px;
+  padding: 8px 6px;
+  background: transparent;
+}
+.journal-step[aria-current='true'] {
+  background: color-mix(in srgb, var(--teal) 8%, transparent);
+}
+.journal-step .step-name {
+  font-size: 11px;
+  color: var(--teal);
+  font-weight: 600;
+}
+.journal-step .step-body,
+.journal-step .clip {
+  display: block;
+  min-width: 0;
+}
+.journal-step small {
+  color: var(--sub);
+  font-size: 10px;
+  margin-top: 3px;
+}
+.erase-confirm,
+.journal-empty {
+  margin-top: 12px;
+}
+.in-history {
+  display: none;
+}
+@media (max-width: 284px) {
+  .task-tabs #modes {
+    flex: 1;
+  }
+  #modes button {
+    padding-inline: 5px;
+  }
+  #newTask {
+    font-size: 11px;
+    padding-inline: 2px;
+  }
 }

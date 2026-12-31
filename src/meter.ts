@@ -100,7 +100,20 @@ export function providerUsage(agent: string, reply: ProcessResult): Usage | unde
     if (read !== undefined) values.read = read
     if (write !== undefined) values.write = write
     if (reasoning !== undefined) values.reasoning = reasoning
-    if (total && total >= Math.max(input ?? 0, output ?? 0, read ?? 0, write ?? 0, reasoning ?? 0))
+    // Antigravity can report uncached input + output as its total, even
+    // when more tokens were read from cache. Keep those counters separate.
+    const separateCache = agent === 'antigravity' && total === plus(input, output)
+    if (
+      total &&
+      total >=
+        Math.max(
+          input ?? 0,
+          output ?? 0,
+          separateCache ? 0 : (read ?? 0),
+          separateCache ? 0 : (write ?? 0),
+          reasoning ?? 0
+        )
+    )
       values.total = total
     if (Object.keys(values).length > 1) return values
   } catch {

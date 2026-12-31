@@ -181,6 +181,7 @@ export type Metric = {
 }
 export type Task = Piece & { route: Route | null }
 export type Preview = {
+  branch?: string
   key: string
   mode: Mode
   lang: Lang

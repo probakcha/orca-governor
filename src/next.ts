@@ -166,6 +166,17 @@ export class NextSteps {
   canContinue(owner: Owner, b: Book, token: unknown) {
     return !!this.current(owner, b, token)
   }
+  restore(owner: Owner, b: Book, token: unknown) {
+    const r = this.current(owner, b, token)
+    if (!r) return false
+    return {
+      token: str(token, 64),
+      instruction: r.instruction,
+      readOnly: r.readOnly,
+      cautious: r.cautious,
+      leads: publicLeads(r.leads)
+    }
+  }
   select(owner: Owner, b: Book, input: unknown, mode: Mode): Transition {
     const req = object(input),
       r = this.current(owner, b, req.token)

@@ -2,8 +2,8 @@
   "manifestVersion": 2,
   "id": "governor",
   "name": "Governor",
-  "version": "6.2.0",
-  "description": "Ask about your project, then choose a plan or run directly. Governor selects agents, verifies findings and tracks model usage across steps. English / 한국어",
+  "version": "7.0.0",
+  "description": "Keep Ask, Plan and Auto drafts separate. Reopen tasks, review suggestions before spending tokens, route agents and verify results. English / 한국어",
   "author": {
     "name": "probakcha",
     "url": "https://github.com/probakcha"
@@ -17,6 +17,16 @@
   },
   "screenshots": [
     {
+      "path": "assets/tasks-en.png",
+      "alt": "Task history and a separate Plan draft with an explicit link to Ask.",
+      "caption": "Review past work, restore drafts and reconnect only the steps you choose."
+    },
+    {
+      "path": "assets/tasks-ko.png",
+      "alt": "작업 기록과 질문에서 이어진 계획 초안 예시.",
+      "caption": "진행했던 작업을 다시 열고, 질문·계획·자동 탭에서 각자 쓰던 내용을 이어가세요."
+    },
+    {
       "path": "assets/en.png",
       "alt": "English goal editor and a two-step plan for an Excel export, shown side by side with sample data.",
       "caption": "Review the work, agent choices and acceptance checks before running."
@@ -28,23 +38,13 @@
     },
     {
       "path": "assets/review-en.png",
-      "alt": "Sample order export review with two next actions and an optional scope editor.",
-      "caption": "Continue with a plan or Auto run. Choose which findings to address."
+      "alt": "Sample order export review with two draft actions and an optional scope editor.",
+      "caption": "Add a suggestion to Plan or Auto. Edit it before you submit."
     },
     {
       "path": "assets/review-ko.png",
-      "alt": "주문 내보내기 검토 예시와 계획 세우기, 자동 실행 버튼.",
-      "caption": "검토 결과에서 계획을 세우거나 바로 실행하세요. 필요한 항목만 선택할 수 있습니다."
-    },
-    {
-      "path": "assets/accounts-en.png",
-      "alt": "Sample account quotas and separate Codex Ultra and Persistent settings.",
-      "caption": "Allow delegation or extended work separately. Either option selects Quality."
-    },
-    {
-      "path": "assets/accounts-ko.png",
-      "alt": "예시 계정의 잔여량과 Ultra 및 Persistent 개별 설정 화면.",
-      "caption": "Ultra 또는 Persistent를 켜면 품질 우선으로 전환됩니다. 기본은 둘 다 꺼짐입니다."
+      "alt": "주문 내보내기 검토 예시와 계획에 담기, 자동에 담기 버튼.",
+      "caption": "추천 문구를 원하는 탭에 담고 직접 확인한 뒤 전송하세요."
     }
   ],
   "engines": {
@@ -62,7 +62,8 @@
           "path": "M21 12A9 9 0 1 1 12 3 M21 4L13.5 14L7 17L10 10.5Z M12 19V21 M3 12H5"
         },
         "entry": "panel/index.html",
-        "ui": "html"
+        "ui": "html",
+        "whenHidden": "keep"
       }
     ],
     "statusBarItems": [

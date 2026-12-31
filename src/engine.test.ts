@@ -8,7 +8,7 @@ import type { Port } from './engine.ts'
 import { executionActivity, putActivity } from './activity.ts'
 import type { Ledger } from './activity.ts'
 import { dispatchTitle } from './meter.ts'
-import { localPlan, prepare, parseResult } from './planning.ts'
+import { localPlan, prepare, parseResult, taskPrompt, focusedAuto } from './planning.ts'
 
 function setup(options: { two?: boolean; limit?: number; review?: boolean; risk?: boolean } = {}) {
   const c: Context = {
@@ -40,7 +40,12 @@ function setup(options: { two?: boolean; limit?: number; review?: boolean; risk?
       primary: true,
       unavailable: false,
       models: [
-        { id: 'default-sol', label: 'Sol', efforts: ['low', 'medium', 'high', 'xhigh'], primary: true },
+        {
+          id: 'default-sol',
+          label: 'Sol',
+          efforts: ['low', 'medium', 'high', 'xhigh'],
+          primary: true
+        },
         { id: 'mini', label: 'Mini', efforts: ['low', 'medium'], primary: false }
       ]
     }
@@ -319,6 +324,68 @@ test('A reported failure without a failing local check cannot spend a retry', as
   assert.equal(w.launches.length, 1)
   assert.equal(w.run().revisions, undefined)
 })
+test('a branch change rejects an approved preview without a launch', async () => {
+  const w = setup()
+  w.s.branch = 'other'
+  await assert.rejects(() => w.start(), /STALE_PLAN/)
+  assert.equal(w.launches.length, 0)
+})
+test('only fully specified Auto changes in clean, known files can skip the planner', () => {
+  const goal =
+    'Fix only shippingFee in src/shipping.js. At 30000 or above return zero, otherwise return 3000. Keep existing tests unchanged and run node --test.'
+  const p = preferences({ planner: 'auto', strategy: 'balanced' })
+  const c = { ...setup().c, paths: ['src/shipping.js'] }
+  assert.ok(focusedAuto(goal, c, p))
+  for (const options of [
+    { planner: 'codex' },
+    { strategy: 'quality' },
+    { allowUltra: true },
+    { allowPersistent: true },
+    { planCode: true },
+    { effort: 'high' }
+  ])
+    assert.equal(focusedAuto(goal, c, preferences({ ...p, ...options })), false)
+  for (const changes of [
+    { paths: [] },
+    { incomplete: true },
+    { inventoryLimited: true },
+    { choices: ['abc'] },
+    { dirty: ['a.txt'] },
+    { overlap: ['src/shipping.js'] },
+    { concurrent: 1 }
+  ])
+    assert.equal(focusedAuto(goal, { ...c, ...changes }, p), false)
+  for (const extra of [
+    ' Do not edit.',
+    ' Explain why.',
+    ' Change authentication.',
+    ' Refactor all files.',
+    ' Change src/other.ts.'
+  ])
+    assert.equal(focusedAuto(goal + extra, c, p), false)
+})
+test('a single-step implementation prompt includes the goal, work and checks once and keeps safety requirements', async () => {
+  const w = setup()
+  await w.start()
+  const r = w.run()
+  r.preview.plan.goal = 'A precise single goal'
+  r.preview.plan.brief = r.preview.plan.goal + '\nOnly this work'
+  r.preview.tasks[0].title = r.preview.plan.goal
+  r.preview.tasks[0].work = 'Only this work'
+  r.preview.tasks[0].tests = ['Verify the boundary']
+  r.preview.plan.acceptance = ['Verify the boundary', 'Keep this condition']
+  const prompt = taskPrompt(r)
+  for (const text of [
+    'A precise single goal',
+    'Only this work',
+    'Verify the boundary',
+    'Keep this condition',
+    'No commits',
+    'GOVERNOR_RESULT {'
+  ])
+    assert.equal(prompt.split(text).length, 2, text)
+  assert.doesNotMatch(prompt, /Earlier evidence.*\[\]|adjustment.*null/)
+})
 test('new revision or lower quota invalidates preview before spending', async () => {
   const w = setup()
   w.c.revision = 'xyz'
@@ -373,9 +440,14 @@ test('a result cannot confirm a different run, part, or user message', () => {
   assert.equal(progress({ entries: [failed, failed, failed] }).repeat, true)
 })
 test('plugin lifecycle works on Orca test host and rejects a missing workspace', async () => {
-  const host = mockHost({ results: { 'workspace.readContext': null, 'statusBar.update': { ok: true } } })
+  const host = mockHost({
+    results: { 'workspace.readContext': null, 'statusBar.update': { ok: true } }
+  })
   const mock = await mountWorker(worker, { host })
-  assert.deepEqual(await mock.request('overview', { fast: true }), { ok: false, code: 'NO_WORKSPACE' })
+  assert.deepEqual(await mock.request('overview', { fast: true }), {
+    ok: false,
+    code: 'NO_WORKSPACE'
+  })
   assert.deepEqual(mock.refusals, [])
   await mock.deactivate()
 })
@@ -390,7 +462,14 @@ test('remote workspaces never touch local files or launch agents', async () => {
       },
       'workspace.list': {
         workspaces: [
-          { id: 'foo', kind: 'folder', name: 'Test', branch: null, path: '/tmp', hostId: 'ssh:server' }
+          {
+            id: 'foo',
+            kind: 'folder',
+            name: 'Test',
+            branch: null,
+            path: '/tmp',
+            hostId: 'ssh:server'
+          }
         ],
         truncated: false
       },

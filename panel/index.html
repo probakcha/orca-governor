@@ -19,7 +19,7 @@
             stroke-linecap="round"
           />
           <path d="m25.3 6.7-6.8 11.8-6 1 1.2-5.8Z" fill="#49dfb5" /></svg
-        >Governor<span class="version" aria-label="Version 6.2.0">6.2.0</span>
+        >Governor<span class="version" aria-label="Version 7.0.0">7.0.0</span>
       </div>
       <div class="line">
         <button class="bare" id="locale" aria-label="한국어 / English">한국어</button>
@@ -36,12 +36,30 @@
       </div>
     </header>
     <main>
-      <section id="workspace"></section>
+      <div class="line spread workspace-row">
+        <section id="workspace"></section>
+        <button
+          id="taskHistory"
+          class="bare"
+          data-action="task-history"
+          aria-controls="taskList"
+          aria-expanded="false"
+          disabled
+        ></button>
+      </div>
+      <div id="taskWarning" class="notice bad" role="status" hidden></div>
+      <div id="resumeTask" hidden></div>
       <div id="error" role="alert" hidden></div>
       <section id="settings" hidden></section>
       <section id="groups" hidden></section>
+      <section id="taskList" hidden></section>
       <div id="composer">
+        <div class="line spread wrap task-tabs">
+          <div id="modes" role="group"></div>
+          <button id="newTask" class="bare" data-action="task-new"></button>
+        </div>
         <h1 id="heading"></h1>
+        <div id="connection" hidden></div>
         <div class="entry">
           <textarea
             rows="5"
@@ -71,7 +89,7 @@
           </div>
         </div>
         <div class="line submit">
-          <div id="modes" role="group"></div>
+          <span id="draftStatus" class="muted" role="status"></span>
           <button id="submit" class="primary">
             <span></span><svg viewBox="0 0 24 24"><path d="M5 12h14m-6-6 6 6-6 6" /></svg>
           </button>
@@ -84,6 +102,7 @@
         <div><span></span><small id="elapsed" aria-hidden="true"></small></div>
         <button class="bare" id="cancel"></button>
       </div>
+      <div id="folded" hidden></div>
       <section id="transient" hidden></section>
       <section id="work" aria-live="polite"></section>
       <section id="inventory" class="separator"></section>
@@ -96,6 +115,7 @@
     </main>
     <script src="insights.js"></script>
     <script src="next.js"></script>
+    <script src="tasks.js"></script>
     <script src="app.js"></script>
   </body>
 </html>

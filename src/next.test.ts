@@ -157,8 +157,10 @@ test('recommendations expose only scoped metadata, never the original answer, fi
 test('only the originating panel, workspace, branch and a valid nonempty selection can continue', () => {
   const { steps, b, choice } = setup()
   assert.ok(steps.canContinue(owner, b, choice.token))
+  assert.ok(steps.restore(owner, b, choice.token))
   for (const change of [{ key: 'other' }, { panel: 'other' }, { branch: 'other' }]) {
     assert.equal(steps.canContinue({ ...owner, ...change }, b, choice.token), false)
+    assert.equal(steps.restore({ ...owner, ...change }, b, choice.token), false)
     assert.throws(() => steps.select({ ...owner, ...change }, b, choice, 'auto'), /STALE_NEXT/)
   }
   for (const selected of [[], [2], [-1], [0, 0], ['0'], [0.5], null])

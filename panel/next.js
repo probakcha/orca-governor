@@ -1,5 +1,5 @@
-// Suggestions and edits live only in this panel. The worker owns their validity.
-// Rendering, changing the selection and going back make no model requests.
+// Only the worker can validate an existing suggestion. These buttons
+// prepare a draft locally and never submit a plan or launch a writer.
 window.createGovernorNext = ({ t, esc, button, fold, msg }) => {
   function choice(step) {
     const selected = step.next.leads.filter((_, i) => step.selected.includes(i))
@@ -22,7 +22,7 @@ window.createGovernorNext = ({ t, esc, button, fold, msg }) => {
           : selected.some((x) => !x.grounded)
             ? t('추가 확인이 필요해 계획을 추천합니다.', 'Plan first to verify open questions.')
             : simple
-              ? t('범위가 명확해 바로 실행할 수 있습니다.', 'A focused change, ready to run.')
+              ? t('범위가 명확해 자동을 추천합니다.', 'A focused change. Auto is a good fit.')
               : selected.length > 1
                 ? t(
                     '여러 항목을 함께 다뤄 계획을 추천합니다.',
@@ -58,9 +58,15 @@ window.createGovernorNext = ({ t, esc, button, fold, msg }) => {
       '</h3><span id="nextCount"></span></div>' +
       '<p id="nextNote" class="muted note" aria-live="polite"></p>' +
       '<div class="next-actions">' +
-      button('next-plan', t('계획 세우기', 'Create plan')) +
-      button('next-auto', t('자동 실행 →', 'Auto run →')) +
+      button('next-plan', t('계획에 담기', 'Add to Plan')) +
+      button('next-auto', t('자동에 담기', 'Add to Auto')) +
       '</div>' +
+      '<p class="muted note">' +
+      t(
+        '초안만 채웁니다. 전송 전까지 토큰을 쓰지 않습니다.',
+        'Fills a draft. No tokens used until you submit.'
+      ) +
+      '</p>' +
       fold(
         leads.length
           ? t('작업 범위와 추천 프롬프트', 'Scope and suggested prompt')
@@ -106,7 +112,7 @@ window.createGovernorNext = ({ t, esc, button, fold, msg }) => {
       const suggested = !disabled && (simple && !occupied) === (mode === 'auto')
       el.classList.toggle('primary', suggested)
       el.setAttribute('aria-label', el.textContent + (suggested ? t(' · 추천', ' · Suggested') : ''))
-      el.disabled = locked || disabled || (occupied && mode === 'auto')
+      el.disabled = locked || disabled
       el.setAttribute('aria-describedby', 'nextNote')
     }
     box

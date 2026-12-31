@@ -89,6 +89,26 @@ async function updateActivity() {
 }
 function errorText(code) {
   const map = {
+    TASKS_FULL: [
+      '작업 기록의 보관 한도를 넘었습니다. 이전 기록을 정리해 주세요.',
+      'Task storage is full. Remove some older history.'
+    ],
+    TASKS_CHANGED: [
+      '기록 보관 시간이 만료되었거나 다른 패널에서 변경했습니다. 지금 입력은 이 화면에만 남습니다. 필요하면 복사 후 패널을 다시 여세요.',
+      'The temporary copy expired or changed in another panel. Copy your edits before reopening the panel.'
+    ],
+    TASKS_INVALID: [
+      '기존 기록을 열지 못했습니다. 원본을 보존하고 이 화면에서만 작업합니다.',
+      'History unavailable. Original retained. Changes stay in this panel.'
+    ],
+    TASKS_SAVE: [
+      '기록을 저장하지 못했습니다. 입력을 복사한 뒤 저장 공간을 확인하세요.',
+      'Could not save history. Copy this draft and check storage.'
+    ],
+    TASKS_SECRET: [
+      '비밀값으로 보이는 내용이 있어 로컬 보관본을 갱신하지 않았습니다. 민감한 내용을 제거해 주세요.',
+      'Local copy not updated. Remove possible secrets first.'
+    ],
     RECORDS_UNAVAILABLE: [
       '작업 기록을 읽을 수 없어 실행을 멈췄습니다. 저장소를 확인하고 새로고침하세요.',
       'Could not read work records. Check local storage and refresh before continuing.'
@@ -249,7 +269,6 @@ function updateControls() {
   insights.controls()
   syncNext()
   const count = $('goal').value.trim().length
-  $('count').textContent = count ? count.toLocaleString() + ' / 6,000' : ''
   $('submit').disabled = $('enhance').disabled =
     !ready || busy || !!groupEdit || active() || !!book.damage || count < 2
   const hold = occupied && mode === 'auto'
@@ -269,7 +288,7 @@ function updateControls() {
     document
       .querySelectorAll('[data-action="retry"],[data-action="clear"]')
       .forEach((a) => (a.disabled = true))
-  $('goal').readOnly = busy && (!ready || !!controller)
+  $('goal').readOnly = busy || !ready
   $('attach').disabled = $('undo').disabled = busy || active()
   $('undo').hidden = !undo
   $('reload').disabled = busy || !!groupEdit
@@ -291,7 +310,8 @@ function updateControls() {
   }
   $('modes')
     .querySelectorAll('button')
-    .forEach((a) => (a.disabled = busy))
+    .forEach((a) => (a.disabled = busy || active() || !ready))
+  taskControls()
 }
 function renderBase() {
   document.documentElement.lang = lang
@@ -332,7 +352,11 @@ function renderBase() {
     )
     .join('')
   $('submit').querySelector('span').textContent =
-    mode === 'auto' ? t('실행', 'Run') : mode === 'plan' ? t('계획 보기', 'Plan') : t('질문하기', 'Ask')
+    mode === 'auto'
+      ? t('자동 실행', 'Run Auto')
+      : mode === 'plan'
+        ? t('계획 보기', 'View plan')
+        : t('질문하기', 'Ask')
   const assistant = plannerName()
   $('hint').textContent =
     mode === 'ask'
@@ -377,7 +401,7 @@ function renderBase() {
       '</p>' +
       '<p>' +
       t(
-        'Orca 계정과 연결된 도구에 목표, 프로젝트 정보와 파일 이름을 보냅니다. 질문과 계획은 각각 허용한 경우에만 파일 일부를 보냅니다. 다음 작업을 선택하면 원래 질문과 선택한 항목의 제목, 근거 위치가 전달됩니다. 비밀값은 제외하세요.',
+        'Orca 계정과 연결된 도구에 목표, 프로젝트 정보와 파일 이름을 보냅니다. 질문과 계획은 각각 허용한 경우에만 파일 일부를 보냅니다. 담기는 초안만 작성합니다. 연결한 초안을 전송하면 원래 질문, 선택한 항목의 제목과 근거 위치를 함께 보냅니다. 비밀값은 제외하세요.',
         'The tool linked to your Orca account receives your goal, project details, file names and excerpts enabled separately for Ask and planning. A follow-up includes your original question, selected titles and references. Omit secrets.'
       ) +
       '</p>' +
@@ -656,8 +680,8 @@ function renderSettings() {
     (askDelete
       ? msg(
           t(
-            '이 작업 공간의 계획, 실행 기록, 복구용 백업, 모델 성과와 평가를 삭제합니다. Orca 세션은 유지됩니다.',
-            'Clears this workspace’s plans, runs, recovery backups, performance and ratings. Orca sessions are kept.'
+            '이 작업 공간의 모든 브랜치에서 초안과 답변, 로컬 보관 설정, 계획, 실행 기록, 복구용 백업, 모델 성과와 평가를 삭제합니다. Orca 세션은 유지됩니다.',
+            'Clears drafts, answers, history storage choices, plans, runs, recovery backups, performance and ratings across all branches of this workspace. Orca sessions are kept.'
           ),
           true
         )
@@ -1178,86 +1202,310 @@ function drawRoute(r, background = false) {
 }
 const nextView = window.createGovernorNext({ t, esc, button, fold, msg })
 let answerStep = null
-let plainReply = null
-// In this panel only. Never write drafts, answer text or continuation
-// capabilities to disk, history, URL parameters or another workspace.
-const recent = new Map()
 const recentKey = (w) => JSON.stringify([w.id, w.branch || ''])
-function forgetDraft(key) {
-  clearTimeout(recent.get(key)?.timer)
-  recent.delete(key)
-}
-window.addEventListener('pagehide', () => {
-  for (const key of recent.keys()) forgetDraft(key)
+const desk = window.createGovernorTasks({
+  t,
+  esc,
+  button,
+  fold,
+  async send(name, data) {
+    const reply = await bridge.plugin.request(name, data, { timeoutMs: 15000 })
+    if (!reply?.ok) throw Error(reply?.code || 'TASKS_SAVE')
+    return reply.data
+  },
+  warn(code) {
+    $('taskWarning').hidden = !code
+    $('taskWarning').textContent = code ? errorText(code) : ''
+  }
 })
+let expiredLink = false
+let restoring = 0
 function rememberDraft() {
   if (!snapshot) return
-  const key = recentKey(snapshot.workspace)
-  // A second switch may arrive while the worker is validating this draft.
-  // The cached answer is still authoritative until restoration finishes.
-  if (!ready && recent.has(key)) return
-  forgetDraft(key)
-  if (book.damage || active() || !$('goal').value.trim()) return
-  if (recent.size >= 8) forgetDraft(recent.keys().next().value)
-  const ttl = 30 * 60000
-  recent.set(key, {
-    until: Date.now() + ttl,
-    timer: setTimeout(() => forgetDraft(key), ttl),
-    input: $('goal').value,
-    mode,
-    undo,
-    transient,
-    answerStep,
-    plainReply,
-    expanded: !!$('transient').querySelector('.next-step details')?.open,
-    run: book.run?.id,
-    preview: book.preview?.key
-  })
+  if (answerStep) desk.suggestion(answerStep, !!$('transient').querySelector('.next-step details')?.open)
+  else desk.save()
+}
+function edited(force = false) {
+  const before = desk.current()
+  const row = desk.edit(mode, $('goal').value, undo, transient?.expanded || '', force)
+  if (row !== before || answerStep || retryToken) {
+    ++restoring
+    showExtra()
+    expiredLink = !!row?.linked && !desk.find(row.parent)?.ticket
+    renderWork()
+  }
+  desk.save()
+  updateControls()
+}
+function isLivePlan(row = desk.current(), p = book.preview) {
+  return !!(
+    p &&
+    row?.kind === 'plan' &&
+    row.ref === p.key &&
+    (row.linked
+      ? p.plan.followUp && p.plan.goal.startsWith(row.input.trim() + '\n')
+      : row.undo && row.expanded
+        ? p.plan.goal === row.undo ||
+          p.plan.goal === row.input.trim() ||
+          (p.plan.goal.startsWith(row.undo + '\n') && p.plan.goal.endsWith('\n' + row.input.trim()))
+        : p.plan.goal === row.input.trim()) &&
+    (p.branch === undefined || p.branch === snapshot?.workspace.branch) &&
+    p.context &&
+    p.tasks &&
+    Date.now() - p.created <= 60 * 60000
+  )
+}
+function sameSettings(p) {
+  return (
+    samePolicy(policy, p.policy) && (snapshot.groups?.revision || '') === (p.policy.groupRevision || '')
+  )
+}
+function savedPreview(row) {
+  return {
+    plan: {
+      answer: row.output,
+      traceId: row.trace,
+      measuredTokens: row.tokens,
+      localCheck: row.local
+    },
+    context: {}
+  }
+}
+function renderEditor() {
+  ++restoring
+  mode = desk.mode
+  const row = desk.current()
+  showExtra()
+  $('goal').value = row?.input || ''
+  undo = row?.undo || ''
+  transient = row?.expanded ? { expanded: row.expanded } : null
+  expiredLink = !!row?.linked && !isLivePlan(row) && !desk.find(row.parent)?.ticket
+}
+async function resumeEditor() {
+  renderEditor()
+  const serial = restoring
+  const row = desk.current()
+  const source = row?.linked ? desk.find(row.parent) : row
+  const ticket = source?.ticket
+  if (!row || book.damage || active()) return
+  let next
+  if (ticket && (row.kind === 'answer' || (row.linked && !isLivePlan(row)))) {
+    next = await request('canContinue', { token: ticket, details: true }).catch(() => false)
+    if (serial !== restoring || desk.current() !== row || active() || book.damage) return
+    if (row.linked) expiredLink = !next
+  }
+  if (row.kind !== 'answer') return
+  const live = desk.live.get(row.id)
+  const p = live?.p || savedPreview(row)
+  const trace = live?.trace
+  if (next?.token && next.token === ticket) {
+    showAnswer({
+      p,
+      trace,
+      next,
+      selected: row.selected || [],
+      instruction: row.instruction ?? next.instruction,
+      input: row.input,
+      stage: 'answer'
+    })
+    const details = $('transient').querySelector('.next-step details')
+    if (details) details.open = !!row.details
+  } else {
+    showPlainAnswer(p, trace, undefined, !!row.suggested)
+    if (!live && row.meta)
+      $('transient')
+        .querySelector('.box')
+        ?.insertAdjacentHTML('beforeend', '<small class="muted">' + esc(row.meta) + '</small>')
+    if (row.suggested && row.instruction)
+      $('transient')
+        .querySelector('.box')
+        ?.insertAdjacentHTML(
+          'beforeend',
+          fold(
+            t('이전 추천 문구', 'Previous suggestion'),
+            '<p class="pre">' + esc(row.instruction) + '</p>'
+          )
+        )
+  }
 }
 async function restoreDraft(id, s) {
-  const key = recentKey(s.workspace)
-  const draft = recent.get(key)
-  if (!draft) return
-  const step = draft.answerStep
-  let valid = false
-  if (
-    draft.until > Date.now() &&
-    step &&
-    !active() &&
-    !book.damage &&
-    draft.run === book.run?.id &&
-    draft.preview === book.preview?.key
-  ) {
-    valid = await request('canContinue', { token: step.next.token }).catch(() => false)
+  await desk.open(s.workspace, () => id === epoch && snapshot === s)
+  if (id !== epoch || snapshot !== s) return
+  desk.sync(book, s.workspace, active())
+  await resumeEditor()
+}
+async function chooseTask(tab, id) {
+  const owner = snapshot
+  desk.select(tab, id)
+  desk.save()
+  const loading = resumeEditor()
+  renderBase()
+  await loading
+  if (snapshot === owner) renderBase()
+}
+function taskControls() {
+  const locked = busy || !ready || !!groupEdit || active() || !!book.damage
+  const row = desk.current()
+  const historyButton = $('taskHistory')
+  historyButton.disabled = locked
+  $('newTask').disabled = locked
+  $('connection')
+    .querySelectorAll('button')
+    .forEach((el) => (el.disabled = locked))
+  $('taskList')
+    .querySelectorAll('button,input')
+    .forEach((el) => (el.disabled = locked))
+  $('resumeTask')
+    .querySelectorAll('button')
+    .forEach((el) => (el.disabled = locked))
+  $('folded')
+    .querySelectorAll('button')
+    .forEach((el) => (el.disabled = locked))
+  $('transient')
+    .querySelectorAll('[data-action="task-fold"]')
+    .forEach((el) => (el.disabled = locked))
+  const linked = !!row?.linked
+  const stale = linked && expiredLink && !isLivePlan(row)
+  const limit = linked ? 1200 : 6000
+  $('goal').maxLength = limit
+  if (linked) {
+    $('enhance').disabled = true
+    $('attach').disabled = true
+    if (stale || $('goal').value.length > limit) $('submit').disabled = true
   }
-  if (id !== epoch || snapshot !== s || recent.get(key) !== draft) return
-  forgetDraft(key)
-  if (
-    draft.until <= Date.now() ||
-    book.damage ||
-    active() ||
-    draft.run !== book.run?.id ||
-    draft.preview !== book.preview?.key
-  )
-    return
-  mode = draft.mode
-  $('goal').value = draft.input
-  undo = draft.undo
-  transient = draft.transient
-  if (step?.stage === 'preview') {
-    if (valid && step.previewKey === book.preview?.key) answerStep = step
-  } else if (step && valid && step.input === draft.input) {
-    showAnswer(step)
-    const scope = $('transient').querySelector('.next-step details')
-    if (scope) scope.open = draft.expanded
-  } else if (step || draft.plainReply) {
-    const saved = step || draft.plainReply
-    showPlainAnswer(saved.p, saved.trace, undefined, !!step || saved.expired)
+  if (row?.kind === 'run') $('submit').disabled = true
+  const existing = isLivePlan(row)
+  const revisit = existing && sameSettings(book.preview)
+  $('submit').querySelector('span').textContent = revisit
+    ? t('계획 확인', 'Show plan')
+    : existing
+      ? t('다시 계획', 'Re-plan')
+      : mode === 'auto'
+        ? t('자동 실행', 'Run Auto')
+        : mode === 'plan'
+          ? t('계획 보기', 'View plan')
+          : t('질문하기', 'Ask')
+  if (revisit) $('submit').disabled = locked
+  if (existing && !revisit) {
+    const launch = $('work').querySelector('[data-action="execute"]')
+    if (launch) launch.disabled = true
+  }
+  $('enhance').hidden = linked
+  $('attach').hidden = linked
+  $('count').textContent = $('goal').value.length
+    ? $('goal').value.length.toLocaleString() + ' / ' + limit.toLocaleString()
+    : ''
+  $('draftStatus').textContent =
+    row?.kind === 'draft' && row.input.trim() && !desk.warning
+      ? desk.stored
+        ? t('로컬 보관', 'Local draft')
+        : t('임시 보관', 'Temporary draft')
+      : ''
+  $('modes')
+    .querySelectorAll('[data-mode]')
+    .forEach((el) => {
+      const r = desk.current(el.dataset.mode)
+      const dot = el.dataset.mode !== mode && r?.kind === 'draft' && !!r.input.trim()
+      el.classList.toggle('has-draft', !!dot)
+      el.setAttribute('aria-label', el.textContent + (dot ? t(' · 작성 중', ' · Draft') : ''))
+    })
+}
+function renderTasks() {
+  const row = desk.current()
+  const paused = book.run?.recovery && desk.rows.find((r) => r.kind === 'run' && r.ref === book.run.id)
+  $('resumeTask').hidden = !paused || row === paused || active() || desk.listing || !!book.damage
+  $('resumeTask').innerHTML = $('resumeTask').hidden
+    ? ''
+    : button('task-open-run', t('보류한 실행 보기', 'View paused run'), 'bare')
+  $('taskHistory').textContent = t('작업 기록', 'History')
+  $('taskHistory').setAttribute('aria-expanded', String(desk.listing))
+  $('newTask').textContent = t('＋ 새 작업', '＋ New task')
+  $('taskList').hidden = !desk.listing
+  $('taskList').innerHTML = desk.listing ? desk.listHtml(book) : ''
+  $('connection').innerHTML = desk.connection(row, expiredLink)
+  $('connection').hidden = !$('connection').innerHTML
+  const folded = !!row?.fold && !active() && !book.damage && !groupEdit && !desk.listing
+  $('folded').hidden = !folded
+  $('folded').innerHTML = folded
+    ? button('task-fold', desk.kindName(row) + t(' 펼치기', ' · Expand'), 'bare')
+    : ''
+  $('transient').hidden =
+    folded || active() || !!book.damage || !!groupEdit || desk.listing || !$('transient').innerHTML
+}
+async function taskAction(a) {
+  if (!ready || active() || book.damage || groupEdit) return
+  const row = desk.current()
+  if (a === 'task-history') {
+    desk.toggle()
+    if (desk.listing) {
+      $('settings').hidden = true
+      $('options').setAttribute('aria-expanded', 'false')
+    }
+    renderWork()
+  } else if (a === 'task-new') {
+    await chooseTask(mode, '')
+    $('goal').focus()
+  } else if (a === 'task-open-run') {
+    const paused = desk.rows.find((r) => r.kind === 'run' && r.ref === book.run?.id)
+    if (paused) await chooseTask(paused.mode, paused.id)
+  } else if (a === 'task-fold' && row) {
+    row.fold = !row.fold
+    desk.save()
+    renderWork()
+  } else if (a === 'task-detach' && row?.linked) {
+    const draft = desk.create(mode, row.input)
+    await chooseTask(mode, draft.id)
+    $('goal').focus()
+  } else if (a === 'task-undo' && row?.replaced) {
+    const old = desk.find(row.replaced)
+    delete row.replaced
+    if (old?.mode === mode) await chooseTask(mode, old.id)
+  } else if (a === 'task-keep') {
+    desk.confirm('')
+    renderWork()
+  } else if (a === 'task-confirm' && desk.removing) {
+    const group = desk.removing
+    const rows = desk.rows.filter((v) => v.group === group)
+    if (rows.some((r) => r.kind === 'run' && r.ref === book.run?.id && book.run?.recovery))
+      throw Error('ALREADY_ACTIVE')
+    const pending = rows.find((r) => r.kind === 'plan' && r.ref === book.preview?.key)
+    const old = snapshot
+    setBusy(t('기록 정리 중', 'Removing records'))
+    if (pending) {
+      await request('clear', { history: false, key: pending.ref })
+      book.preview = null
+    }
+    await desk.forget(group)
+    if (old !== snapshot) return
+    if (row?.group === group) renderEditor()
+    renderBase()
   }
 }
+$('taskList').addEventListener('change', (ev) => {
+  if (ev.target.id !== 'keepTasks') return
+  void handle(async () => {
+    const on = ev.target.checked
+    const owner = snapshot
+    setBusy(t('보관 설정 변경 중', 'Updating storage'))
+    await desk.save(on)
+    if (owner === snapshot) renderWork()
+  })
+})
+$('work').addEventListener('input', (e) => {
+  if (!['revision', 'answer'].includes(e.target.id)) return
+  const row = desk.current()
+  if (!isLivePlan(row)) return
+  row[e.target.id === 'answer' ? 'decision' : 'revision'] = e.target.value
+  desk.save()
+})
+$('transient').addEventListener(
+  'toggle',
+  (e) => {
+    if (e.target.closest?.('.next-step') && answerStep) desk.suggestion(answerStep, e.target.open)
+  },
+  true
+)
 const showingAnswer = () => answerStep?.stage === 'answer'
-const canGoBack = (p) =>
-  !!answerStep && answerStep.stage === 'preview' && p.key === answerStep.previewKey
 function syncNext() {
   if (showingAnswer())
     nextView.sync(
@@ -1265,12 +1513,6 @@ function syncNext() {
       busy || !ready || !!groupEdit || active() || !!book.damage || answerStep.input !== $('goal').value,
       occupied
     )
-}
-function dropNext() {
-  if (!answerStep) return
-  answerStep = null
-  $('transient').querySelector('.next-step')?.remove()
-  renderWork()
 }
 function showAnswer(step) {
   const { p, trace } = step
@@ -1288,34 +1530,7 @@ function showAnswer(step) {
   renderWork()
   syncNext()
 }
-function displayPlan(step, p) {
-  showExtra()
-  if (step) {
-    step.stage = 'preview'
-    step.previewKey = p.key
-    answerStep = step
-  }
-  $('goal').value = p.plan.goal
-  undo = ''
-  transient = null
-  mode = 'plan'
-  renderBase()
-  $('work').scrollIntoView?.({ block: 'nearest' })
-}
-function restoreAnswer() {
-  if (!book.preview || !canGoBack(book.preview) || active()) return
-  const step = answerStep
-  step.stage = 'answer'
-  $('goal').value = step.input
-  undo = step.undo
-  transient = step.transient
-  mode = 'ask'
-  showAnswer(step)
-  renderBase()
-  $('transient').scrollIntoView?.({ block: 'nearest' })
-}
 async function nextAction(type) {
-  if (type === 'auto' && occupied) return
   const step = answerStep
   if (
     !showingAnswer() ||
@@ -1326,25 +1541,12 @@ async function nextAction(type) {
     groupEdit
   )
     throw Error('STALE_NEXT')
-  const payload = { token: step.next.token, selected: step.selected, instruction: step.instruction }
-  const plan = book.preview
-  if (
-    plan &&
-    plan.key === step.previewKey &&
-    step.selection === JSON.stringify(payload) &&
-    samePolicy(policy, plan.policy) &&
-    (snapshot.groups?.revision || '') === (plan.policy.groupRevision || '') &&
-    plan.lang === lang &&
-    Date.now() - plan.created < 5 * 60000
-  ) {
-    // A previously displayed plan can be reopened without asking again.
-    // Starting it still runs all normal freshness and execution checks.
-    displayPlan(step, plan)
-    if (type === 'auto' && !plan.blocks.length && !plan.reviews.length && !plan.plan.question)
-      await runPreview(plan, true)
-    return
-  }
-  await compose(type, undefined, { next: payload })
+  desk.transfer(type, step)
+  // Moving a suggestion is entirely local. No draft request, launch or retry.
+  renderEditor()
+  renderBase()
+  $('goal').focus()
+  $('goal').setSelectionRange(0, 0)
 }
 $('transient').addEventListener('input', (event) => {
   if (!showingAnswer() || busy) return
@@ -1355,6 +1557,7 @@ $('transient').addEventListener('input', (event) => {
       Number(input.dataset.lead)
     )
   else return
+  desk.suggestion(answerStep, !!$('transient').querySelector('.next-step details')?.open)
   syncNext()
 })
 function usageLink(p) {
@@ -1436,17 +1639,12 @@ function renderPreview(p) {
     return (
       '<div class="box">' +
       msg(t('이전 계획을 다시 만들어 주세요.', 'Regenerate this older plan.')) +
-      button('discard', t('닫기', 'Dismiss'), 'bare') +
+      button('task-fold', t('접기', 'Collapse'), 'bare') +
       '</div>'
     )
   const locked = p.blocks.length > 0 || p.plan.question
   const q = p.plan.question
   const follow = p.plan.followUp
-  const back = canGoBack(p)
-    ? '<div class="next-return">' +
-      button('back-answer', t('← 답변으로', '← Back to answer'), 'bare') +
-      '</div>'
-    : ''
   const original =
     follow && p.plan.source !== 'local' && !p.plan.brief.includes(p.plan.goal)
       ? '<p class="pre">' + esc(p.plan.goal) + '</p>'
@@ -1460,17 +1658,17 @@ function renderPreview(p) {
       : original
         ? fold(t('원래 요청과 조건', 'Original request and constraints'), original)
         : ''
-  return `<div class="box">${back}<div class="line wrap spread"><h2>${q ? t('결정이 필요해요', 'One decision') : t('실행 계획', 'Execution plan')}</h2>${tag(p.plan.source === 'local' ? t('로컬 규칙', 'Local rules') : names[p.plan.source] || p.plan.source)}</div>
+  return `<div class="box"><div class="line wrap spread"><h2>${q ? t('결정이 필요해요', 'One decision') : t('실행 계획', 'Execution plan')}</h2>${tag(p.plan.source === 'local' ? t('로컬 규칙', 'Local rules') : names[p.plan.source] || p.plan.source)}</div>
  ${p.context.root ? '<p class="muted note">' + esc(t('대상 폴더 · ', 'Target folder · ') + p.context.root) + '</p>' : ''}
  ${plannerDetails(p)}${scope}
  ${p.plan.localCheck && p.tasks.length === 1 && p.plan.brief === p.tasks[0].work ? '' : '<p class="pre">' + esc(p.plan.brief) + '</p>'}
- ${q ? `<div class="notice">${esc(q)}</div><textarea id="answer" rows="2" placeholder="${t('원하는 결과를 적어주세요.', 'Specify the outcome.')}"></textarea>` : ''}
+ ${q ? `<div class="notice">${esc(q)}</div><textarea id="answer" maxlength="6000" rows="2" placeholder="${t('원하는 결과를 적어주세요.', 'Specify the outcome.')}"></textarea>` : ''}
   ${p.reviews.map((x) => msg(x)).join('')}${p.blocks.map((x) => msg(x, true)).join('')}
   <p data-activity-note role="status" class="muted note" hidden></p>
  ${q ? '' : tasks(p) + fold(t('완료 조건', 'Acceptance checks'), items(p.plan.acceptance), true)}
  <p class="muted note">${t('순차 실행', 'Sequential')} · ${esc(p.policy.limit)}${t('회 한도', ' launch limit')} · ${esc(p.policy.check === 'diff' && !p.context.git ? t('보고 검토', 'Review report') : commands[p.policy.check])}</p>
- ${fold(t('계획 수정', 'Revise plan'), `<textarea id="revision" rows="3" placeholder="${t('유지하거나 바꿀 내용을 적어주세요.', 'Describe changes to the plan.')}"></textarea><div class="line end">${button('revise', t('반영하기', 'Revise'), 'bare')}</div>`)}
- <div class="line spread wrap section">${button('discard', t('닫기', 'Dismiss'), 'bare')}${button('export', t('저장', 'Save'), 'bare')}
+ ${fold(t('계획 수정', 'Revise plan'), `<textarea id="revision" maxlength="6000" rows="3" placeholder="${t('유지하거나 바꿀 내용을 적어주세요.', 'Describe changes to the plan.')}"></textarea><div class="line end">${button('revise', t('반영하기', 'Revise'), 'bare')}</div>`)}
+ <div class="line spread wrap section">${button('task-fold', t('접기', 'Collapse'), 'bare')}${button('export', t('저장', 'Save'), 'bare')}
  ${button(locked ? 'revise' : 'execute', q ? t('답변 반영', 'Apply answer') : locked ? t('다시 계획', 'Re-plan') : follow?.readOnly ? t('수정 허용 후 자동 실행', 'Allow edits and run') : t('이 계획으로 자동 실행', 'Run this plan'), 'primary')}</div></div>`
 }
 
@@ -1557,25 +1755,46 @@ function renderRun(r) {
  ${revised}${evidence ? fold(t('결과와 검증', 'Evidence'), evidence, !active() && !canResume) : ''}${checkpoint}${fold(t('단계와 완료 조건', 'Steps & acceptance'), plannerDetails(p, !p.plan.followUp) + tasks(p, n) + items(p.plan.acceptance))}
  ${fold(t('실행 기록', 'Activity'), log + `<small>${esc(r.session || r.handle)}</small>`)}
  ${!book.preview && book.remainingChecks?.length && r.phase === 'failed' && !r.recovery ? '<div class="section"><p class="note">' + esc(t('새 계획의 실행 한도로 실패한 검사만 다시 다룹니다. ', 'A new plan and launch budget will cover only failed checks. ') + book.remainingChecks.join(', ')) + '</p>' + button('fix-remaining', t('보완 계획 세우기', 'Plan remaining fixes'), 'primary') + '</div>' : ''}
- <div class="line wrap end section">${button('report', t('보고서 저장', 'Save report'), 'bare')}
+ <div class="line wrap end section">${!active() && !r.recovery ? button('task-fold', t('접기', 'Collapse'), 'bare') : ''}${button('report', t('보고서 저장', 'Save report'), 'bare')}
  ${active() ? button('stop', t('후속 실행 중단', 'Stop queue'), 'danger') : (r.session ? button('answer', t('응답 확인', 'Read reply')) : '') + button('again', t('목표 불러오기', 'Reuse goal'), 'bare') + resume}</div>
  ${active() ? `<p class="muted note">${t('현재 에이전트는 Orca 대화에서 중지할 수 있어요.', 'Stop the current agent in its Orca chat.')}</p>` : ''}</div>`
 }
 function renderWork() {
-  const current = book.preview
-  const r = book.run
-  const continuing =
-    !!current?.plan.followUp && !showingAnswer() && effectiveGoal() === current.plan.goal
-  $('composer').hidden = !!active() || !!groupEdit || !!book.damage || continuing
-  if (book.damage || active()) {
-    if (answerStep) showExtra()
+  const row = desk.current()
+  if ((active() || book.damage) && desk.listing) desk.toggle()
+  if ((book.damage || active()) && answerStep) showExtra()
+  $('composer').hidden = !!active() || !!groupEdit || !!book.damage || desk.listing
+  renderTasks()
+  const live = isLivePlan(row)
+  const run = book.run
+  const isRun = row?.kind === 'run' && row.ref === run?.id
+  let html = ''
+  if (book.damage) html = nextView.damage(book.damage)
+  else if (active()) html = renderRun(run)
+  else if (!desk.listing && !groupEdit && !row?.fold) {
+    if (live) html = renderPreview(book.preview)
+    else if (isRun) html = renderRun(run)
+    else if (row?.kind === 'plan' || row?.kind === 'run') html = desk.archive(row)
   }
-  $('work').innerHTML = book.damage
-    ? nextView.damage(book.damage)
-    : showingAnswer()
-      ? ''
-      : (current ? renderPreview(current) : '') +
-        (r ? (current ? fold(t('이전 실행', 'Previous run'), renderRun(r)) : renderRun(r)) : '')
+  $('work').innerHTML = html
+  if (live && html && !active() && !book.damage) {
+    if (!sameSettings(book.preview))
+      $('work').insertAdjacentHTML(
+        'afterbegin',
+        msg(
+          t(
+            '실행 설정이 바뀌었습니다. 새 계획을 요청해 주세요.',
+            'Settings changed. Request a fresh plan before running.'
+          )
+        )
+      )
+    if ($('revision')) $('revision').value = row.revision || ''
+    if ($('answer')) $('answer').value = row.decision || ''
+    if (row.revision && $('revision')) $('revision').closest('details').open = true
+  }
+  $('inventory').hidden = $('privacy').hidden = desk.listing
+  $('history').hidden = !desk.listing
+  $('insights').classList.toggle('in-history', desk.listing)
   const previous = (book.history || [])
     .map(
       (h) =>
@@ -1728,13 +1947,12 @@ function retryOption(offer, hasFiles) {
 }
 function showExtra(type, text, details = '', offer, hasFiles = false) {
   answerStep = null
-  plainReply = null
   dropRetry()
   if (offer) details = retryOption(offer, hasFiles) + details
   $('transient').hidden = !text && !details
   $('transient').innerHTML =
     text || details
-      ? `<div class="box"><div class="line spread"><h2>${esc(type)}</h2>${button('dismiss', '×', 'bare')}</div>${text ? '<p class="pre">' + esc(text) + '</p>' : ''}${details}</div>`
+      ? `<div class="box"><div class="line spread"><h2>${esc(type)}</h2>${desk.current()?.kind === 'answer' ? button('task-fold', t('접기', 'Collapse'), 'bare') : button('dismiss', t('닫기', 'Dismiss'), 'bare')}</div>${text ? '<p class="pre">' + esc(text) + '</p>' : ''}${details}</div>`
       : ''
 }
 function setBusy(text = '', cancel = false) {
@@ -1781,7 +1999,7 @@ async function refresh(fresh = false, expected = '') {
         book = {}
       }
       endGroups()
-      $('goal').value = s.book.preview?.plan.goal || ''
+      $('goal').value = ''
       askDelete = false
       undo = ''
       showExtra()
@@ -1800,7 +2018,7 @@ async function refresh(fresh = false, expected = '') {
     if (changed) {
       await restoreDraft(id, s)
       if (id !== epoch) return
-    }
+    } else if (desk.sync(book, s.workspace, active())) renderEditor()
     renderBase()
     if (fresh) insights.invalidate()
     setBusy(t('모델 및 잔여량 확인 중', 'Checking models and quota'))
@@ -1824,10 +2042,12 @@ async function readBook() {
   const w = snapshot.workspace.id
   const b = await request('book')
   if (id === refreshSerial && w === snapshot?.workspace.id) {
-    if (b.preview && !$('goal').value.trim() && !busy) $('goal').value = b.preview.plan.goal
     const changed = book?.run?.changed !== b.run?.changed
     book = b
-    renderWork()
+    if (!controller && desk.sync(book, snapshot.workspace, active())) {
+      renderEditor()
+      renderBase()
+    } else renderWork()
     if (changed) {
       if (!active()) insights.invalidate()
       const providers = await request('usage')
@@ -1844,15 +2064,15 @@ async function runPreview(p, reviewed) {
   const id = epoch
   if (
     reviewed &&
-    (effectiveGoal() !== p.plan.goal ||
+    (!isLivePlan(desk.current(), p) ||
+      desk.current().input !== $('goal').value ||
       !samePolicy(policy, p.policy) ||
       (snapshot.groups?.revision || '') !== (p.policy.groupRevision || ''))
   ) {
     // Never send a draft with different text or execution settings.
-    return compose('plan')
+    throw Error('STALE_PLAN')
   }
   setBusy(t('경로와 예비 사용량 재확인 중', 'Rechecking route and reserve'))
-  const origin = canGoBack(p) ? answerStep : null
   const before = snapshot.workspace.id
   const received = await request('start', {
     key: p.key,
@@ -1861,16 +2081,9 @@ async function runPreview(p, reviewed) {
   })
   if (id !== epoch || before !== snapshot?.workspace.id) return
   book = received
-  answerStep = null
-  if (origin && !book.preview) {
-    // Keep the user's input ready for the next question. The execution
-    // checkpoint and exported report retain the complete approved scope.
-    $('goal').value = origin.input
-    undo = origin.undo
-    transient = origin.transient
-    mode = 'ask'
-    renderBase()
-  } else renderWork()
+  desk.sync(book, snapshot.workspace, true)
+  renderEditor()
+  renderBase()
 }
 function effectiveGoal() {
   const text = $('goal').value.trim()
@@ -1899,7 +2112,13 @@ async function awaitDraft(payload, id) {
   try {
     let reply = await request(
       'draft',
-      { lang, policy, groupRevision: snapshot.groups?.revision || '', ...payload },
+      {
+        lang,
+        policy,
+        branch: snapshot.workspace.branch || '',
+        groupRevision: snapshot.groups?.revision || '',
+        ...payload
+      },
       signal
     )
     // A continuation carries no question or policy, so a slow response can never
@@ -1933,21 +2152,23 @@ async function analyze(filters) {
   }
 }
 async function compose(type, retry, transition = {}) {
-  const goal = transition.repair ? book.run.preview.plan.goal : effectiveGoal()
-  const step = answerStep
-  if (
-    !transition.next &&
-    !transition.repair &&
-    book.preview?.plan.followUp &&
-    (type === 'plan' || type === 'auto') &&
-    (goal === book.preview.plan.goal || goal.startsWith(book.preview.plan.goal + '\n'))
-  ) {
-    transition = { reviseFrom: book.preview.key }
-    type = 'plan'
+  const prior = desk.current()
+  const revising = transition.repair || transition.reviseFrom || transition.revision
+  const goal = transition.repair ? book.run.preview.plan.goal : transition.revision || effectiveGoal()
+  if (transition.revision) {
+    const { revision, ...rest } = transition
+    transition = rest
+  }
+  if (!revising && prior?.linked && (type === 'plan' || type === 'auto')) {
+    const source = desk.find(prior.parent)
+    if (!source?.ticket || expiredLink) throw Error('STALE_NEXT')
+    transition = {
+      next: { token: source.ticket, selected: prior.selected, instruction: $('goal').value.trim() }
+    }
   }
   if (goal.length < 2 || goal.length > 6000) throw new Error('INVALID_GOAL')
   const id = epoch
-  if (!transition.next && !transition.reviseFrom) showExtra()
+  showExtra()
   controller = new AbortController()
   setBusy(
     type === 'ask'
@@ -1955,7 +2176,10 @@ async function compose(type, retry, transition = {}) {
       : t('요청을 분석하고 있어요', 'Analyzing the request'),
     true
   )
-  const reply = await awaitDraft({ mode: type, goal, ...transition, ...(retry ? { retry } : {}) }, id)
+  const reply = await awaitDraft(
+    { mode: type, goal, task: prior?.id || '', ...transition, ...(retry ? { retry } : {}) },
+    id
+  )
   if (!reply || id !== epoch) return
   insights.invalidate()
   const { preview: p, trace, providers, refreshUsage } = reply
@@ -1969,6 +2193,7 @@ async function compose(type, retry, transition = {}) {
     renderSettings()
   }
   if (type === 'ask') {
+    desk.answer(mode, $('goal').value, undo, transient?.expanded || '', p, trace, reply.next)
     if (reply.next && !p.plan.note && p.plan.answer && !p.context.choices?.length) {
       const next = reply.next
       showAnswer({
@@ -1997,6 +2222,7 @@ async function compose(type, retry, transition = {}) {
     transient = { expanded: full }
     undo = goal
     $('goal').value = full
+    edited()
     showExtra(
       t('향상 결과', 'Enhanced'),
       [p.plan.note, p.plan.question].filter(Boolean).join('\n'),
@@ -2006,11 +2232,14 @@ async function compose(type, retry, transition = {}) {
     return
   }
   book.preview = p
-  if (transition.next || transition.repair || transition.reviseFrom) {
-    if (transition.next && step) step.selection = JSON.stringify(transition.next)
-    if (transition.reviseFrom && step) step.selection = ''
-    displayPlan(transition.repair ? null : step, p)
-  } else renderWork()
+  if (revising) {
+    desk.plan(p, 'plan', p.plan.goal, '', '', prior)
+  } else {
+    desk.plan(p, type, $('goal').value, undo, transient?.expanded || '')
+  }
+  renderEditor()
+  renderBase()
+  $('work').scrollIntoView?.({ block: 'nearest' })
   if (type === 'auto' && !p.blocks.length && !p.reviews.length && !p.plan.question)
     await runPreview(p, false)
 }
@@ -2045,7 +2274,6 @@ function showPlainAnswer(p, trace, recovery, expired = false) {
     recovery,
     !!trace?.files?.length
   )
-  if (!p.plan.note && p.plan.answer && !p.context.choices?.length) plainReply = { p, trace, expired }
 }
 async function exportFile(r) {
   const p = r ? r.preview : book.preview
@@ -2130,10 +2358,15 @@ async function savePolicy() {
   renderBase()
 }
 function toggleSettings() {
+  if (desk.listing) {
+    desk.toggle()
+    renderWork()
+  }
   $('settings').hidden = !$('settings').hidden
   $('options').setAttribute('aria-expanded', String(!$('settings').hidden))
 }
 async function action(a) {
+  if (a.startsWith('task-')) return taskAction(a)
   if (a === 'groups' || a.startsWith('group-') || a.startsWith('move-')) return groupAction(a)
   switch (a) {
     case 'next-plan':
@@ -2144,11 +2377,10 @@ async function action(a) {
       if (showingAnswer()) {
         answerStep.instruction = answerStep.next.instruction
         $('nextPrompt').value = answerStep.instruction
+        desk.suggestion(answerStep, true)
         syncNext()
       }
       break
-    case 'back-answer':
-      return restoreAnswer()
     case 'fix-remaining':
       if (book.remainingChecks?.length && !book.preview)
         await compose('plan', undefined, { repair: book.run.id })
@@ -2191,28 +2423,22 @@ async function action(a) {
         renderSettings()
         return
       }
+      setBusy(t('기록 삭제 중', 'Clearing records'))
       await request('clear', { history: true })
-      for (const key of recent.keys()) {
-        if (JSON.parse(key)[0] === snapshot?.workspace.id) forgetDraft(key)
-      }
+      desk.reset()
       insights.reset()
       askDelete = false
       undo = ''
       transient = null
       $('goal').value = ''
       showExtra()
-      await readBook()
-      renderSettings()
-      break
-    case 'discard':
-      if (book.preview && canGoBack(book.preview)) restoreAnswer()
-      else if (book.preview?.plan.followUp && effectiveGoal() === book.preview.plan.goal)
-        $('goal').value = ''
-      await request('clear', { history: false })
-      await readBook()
+      snapshot = null
+      book = {}
+      await refresh()
       break
     case 'revise': {
       const answer = $('answer')?.value?.trim() || $('revision')?.value?.trim()
+      if (!isLivePlan()) throw Error('STALE_PLAN')
       const p = book.preview.plan
       if (p.question && !answer) {
         $('answer').focus()
@@ -2223,23 +2449,23 @@ async function action(a) {
           ? p.goal + '\n' + t('대상 폴더 · ', 'Target folder · ') + answer
           : answer
             ? `${p.goal}\n${p.question || t('추가 요구사항', 'Revision')}\n${answer}`
-            : effectiveGoal() || p.goal
+            : p.goal
       if (next.length > 6000) throw new Error('TOO_LARGE')
-      undo = ''
-      transient = null
-      $('goal').value = next
-      await compose('plan')
+      await compose('plan', undefined, {
+        revision: next,
+        ...(p.followUp ? { reviseFrom: book.preview.key } : {})
+      })
       break
     }
     case 'execute':
       await runPreview(book.preview, true)
       break
-    case 'again':
-      dropRetry()
-      $('goal').value = book.run.preview.plan.goal
-      undo = ''
+    case 'again': {
+      const row = desk.create('auto', book.run.preview.plan.goal)
+      await chooseTask('auto', row.id)
       $('goal').focus()
       break
+    }
     case 'answer': {
       const r = await request('recheck', { run: book.run.id })
       showExtra(t('최근 응답', 'Latest reply'), r.answer || r.state)
@@ -2264,6 +2490,19 @@ async function action(a) {
 document.addEventListener('click', (event) => {
   const btn = event.target.closest('button')
   if (!btn || btn.disabled) return
+  if (btn.dataset.entry && !busy && desk.listing) {
+    const row = desk.find(btn.dataset.entry)
+    if (row) {
+      row.fold = false
+      void handle(() => chooseTask(row.mode, row.id))
+    }
+    return
+  }
+  if (btn.dataset.erase && !busy && desk.listing) {
+    desk.confirm(btn.dataset.erase)
+    renderWork()
+    return
+  }
   if (btn.dataset.usage) {
     insights.jump(btn.dataset.usage)
     return
@@ -2275,6 +2514,7 @@ document.addEventListener('click', (event) => {
       undo = ''
       transient = null
       $('goal').value = goal
+      edited()
       await compose('ask')
     })
     return
@@ -2282,21 +2522,17 @@ document.addEventListener('click', (event) => {
   const a = btn.dataset.action
   if (a === 'stop' && busy) void action(a).catch(error)
   else if (a) void handle(() => action(a))
-  else if (btn.dataset.mode) {
-    if (mode !== btn.dataset.mode) {
-      dropRetry()
-      if (showingAnswer()) dropNext()
-    }
-    mode = btn.dataset.mode
-    if (mode !== 'ask' && $('transient').querySelector('[data-project]')) showExtra()
-    renderBase()
+  else if (btn.dataset.mode && mode !== btn.dataset.mode) {
+    void handle(() => chooseTask(btn.dataset.mode))
   }
 })
 $('goal').addEventListener('input', () => {
-  plainReply = null
-  if (showingAnswer()) dropNext()
-  dropRetry()
-  updateControls()
+  const current = desk.current()
+  if (current && current.kind !== 'draft') {
+    undo = ''
+    transient = null
+  }
+  edited()
 })
 $('goal').addEventListener('keydown', (ev) => {
   if ((ev.ctrlKey || ev.metaKey) && ev.key === 'Enter' && !ev.isComposing) {
@@ -2310,13 +2546,25 @@ $('undo').onclick = () => {
   undo = ''
   transient = null
   showExtra()
-  updateControls()
+  edited()
 }
-$('submit').onclick = () => handle(() => compose(mode))
+$('submit').onclick = () =>
+  handle(async () => {
+    if (isLivePlan()) {
+      if (!sameSettings(book.preview)) return action('revise')
+      desk.current().fold = false
+      desk.save()
+      renderWork()
+      $('work').scrollIntoView?.({ block: 'nearest' })
+      return
+    }
+    await compose(mode)
+  })
 $('cancel').onclick = () => controller?.abort()
 $('locale').onclick = () => {
   dropRetry()
   lang = t('en', 'ko')
+  if (desk.warning) $('taskWarning').textContent = errorText(desk.warning)
   if (showingAnswer()) showAnswer(answerStep)
   renderBase()
   void bridge.storage.set('language', lang).catch(error)
@@ -2334,11 +2582,8 @@ $('source').onchange = () =>
     const goal = [$('goal').value, (await f.text()).trim()].filter(Boolean).join('\n')
     if (id !== epoch) return
     if (goal.length > 6000) throw new Error('TOO_LARGE')
-    plainReply = null
-    if (showingAnswer()) dropNext()
-    dropRetry()
     $('goal').value = goal
-    updateControls()
+    edited()
   })
 $('settings').onchange = (e) =>
   handle(async () => {
@@ -2402,6 +2647,8 @@ bridge.on('workspace.changed', (event) => {
   const key = event.context?.workspaceId || ''
   if (key !== workspaceEventId && workspaceEventId !== undefined) {
     rememberDraft()
+    desk.reset()
+    ++restoring
     controller?.abort()
     controller = null
     ++epoch

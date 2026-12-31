@@ -55,6 +55,9 @@ export function totals(rows: Activity[]) {
   const testedRows = rows.filter(tested)
   const first = testedRows.filter((r) => (r.attempt || 1) === 1)
   const known = rows.filter(measured)
+  const reads = rows
+    .map((r) => r.usage?.read)
+    .filter((n): n is number => Number.isSafeInteger(n) && Number(n) >= 0)
   const priced = rows.filter((r) => Number.isFinite(r.usage?.usd) && Number(r.usage?.usd) > 0)
   const attempts = rows.filter((r) => r.stage === 'execute')
   const retries = attempts.filter((r) => Number(r.attempt) > 1)
@@ -115,6 +118,8 @@ export function totals(rows: Activity[]) {
     ).length,
     reroutes: rows.filter((r) => r.rerouted).length,
     known: known.length,
+    cacheCalls: reads.length,
+    cacheRead: reads.length ? sum(reads) : null,
     tokens: known.length ? knownTokenSum : null,
     averageTokens: known.length ? Math.round(knownTokenSum / known.length) : null,
     priced: priced.length,
@@ -298,7 +303,15 @@ export function adjustment(all: Experience, target: Rank, strategy: Policy) {
   const confidence = 0.35 + (0.65 * row.recorded) / row.calls
   const value = Math.round(Math.max(-8, Math.min(6, score)) * confidence * 10) / 10
   if (!value) return
-  return { value, confirmed: row.recorded, samples: row.calls, good, qualityN, per, ms: row.medianMs }
+  return {
+    value,
+    confirmed: row.recorded,
+    samples: row.calls,
+    good,
+    qualityN,
+    per,
+    ms: row.medianMs
+  }
 }
 
 export function recommendations(rows: Activity[]) {
@@ -336,6 +349,70 @@ export function recommendations(rows: Activity[]) {
   return picks.slice(0, 5)
 }
 
+// Compare only earlier, like-for-like measurements. Reporting conventions
+// vary by provider and source. A larger input alone says nothing about why.
+function inputOutliers(rows: Activity[]) {
+  const out = new Map<string, { baseline: number; samples: number }>()
+  const comparable = rows.filter(
+    (r) =>
+      r.stage !== 'insight' &&
+      !r.usage?.mixed &&
+      attribution(r) &&
+      reportedEffort(r) &&
+      Number.isSafeInteger(r.usage?.input) &&
+      Number(r.usage?.input) > 0
+  )
+  for (const group of groupBy(comparable, (r) =>
+    JSON.stringify([cohort(r), modelKey(r), r.usage!.source, !!r.usage!.model, !!r.usage!.effort])
+  )) {
+    group.sort((a, b) => a.at - b.at)
+    for (let i = minSamples; i < group.length; i++) {
+      const r = group[i]
+      const prior = group
+        .slice(Math.max(0, i - 30), i)
+        .filter((a) => a.at < r.at)
+        .map((a) => a.usage!.input!)
+      if (prior.length < minSamples) continue
+      const baseline = median(prior)!
+      if (r.usage!.input! >= Math.max(baseline * 2, baseline + 2000))
+        out.set(r.id, { baseline, samples: prior.length })
+    }
+  }
+  return out
+}
+// This is the measured cost of the linked calls per passing step.
+// Don't infer a completed task from a successful intermediate step.
+function linkedCost(group: Activity[], all: Activity[]) {
+  if (
+    group.length < 2 ||
+    !group.every(measured) ||
+    !group.some((r) => r.id === r.goal) ||
+    group.length !== all.filter((r) => r.goal === group[0].goal).length
+  )
+    return null
+  const executions = group.filter((r) => r.stage === 'execute')
+  if (
+    !executions.length ||
+    !executions.every((r) => r.run && r.step && r.attempt && tested(r)) ||
+    new Set(executions.map((r) => r.run)).size !== 1
+  )
+    return null
+  const steps = groupBy(executions, (r) => String(r.step)).sort((a, b) => a[0].step! - b[0].step!)
+  if (
+    steps.some((tries, i) => {
+      tries.sort((a, b) => a.attempt! - b.attempt!)
+      return (
+        tries[0].step !== i + 1 ||
+        tries.some(
+          (r, j) =>
+            r.attempt !== j + 1 || r.outcome !== (j === tries.length - 1 ? 'verified' : 'check_failed')
+        )
+      )
+    })
+  )
+    return null
+  return Math.round(sum(group.map((r) => r.usage!.total!)) / steps.length)
+}
 export function dashboard(
   rows: Activity[],
   days: number,
@@ -344,6 +421,7 @@ export function dashboard(
   now = Date.now()
 ) {
   const visible = filtered(rows, days, kind, role, now)
+  const outliers = inputOutliers(visible)
   const models = groupBy(visible, modelKey)
     .map((group) => {
       const r = group[0]
@@ -363,7 +441,11 @@ export function dashboard(
       topic: group[0].topic,
       at: Math.max(...group.map((r) => r.at)),
       ...totals(group),
-      items: group.slice().sort((a, b) => a.at - b.at)
+      linkedPerPass: linkedCost(group, rows),
+      items: group
+        .slice()
+        .sort((a, b) => a.at - b.at)
+        .map((r) => (outliers.has(r.id) ? { ...r, inputIncrease: outliers.get(r.id) } : r))
     }))
     .sort((a, b) => b.at - a.at)
   return { summary: totals(visible), models, goals, picks: recommendations(visible) }
@@ -414,6 +496,7 @@ export function reportData(rows: Activity[], days: number, kind?: unknown, role?
             }
           : {}),
         knownTokenCalls: r.known,
+        ...(r.cacheCalls ? { cacheReadCalls: r.cacheCalls, separateCacheReads: r.cacheRead } : {}),
         totalKnownTokens: r.tokens,
         medianMs: r.medianMs,
         verified: r.verified,
